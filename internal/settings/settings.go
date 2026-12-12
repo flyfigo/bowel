@@ -119,6 +119,9 @@ type Settings struct {
 	// Reading is always allowed. "" is ask.
 	MCPPolicy string `json:"mcpPolicy"`
 
+	// SubscriptionUserAgent identifies the client when downloading providers.
+	SubscriptionUserAgent string `json:"subscriptionUserAgent,omitempty"`
+
 	// Tailnet is a tailnet the core joins itself, where the Tailscale app
 	// can't run beside bowel: Android lets one app at a time be the VPN.
 	Tailnet Tailnet `json:"tailnet,omitzero"`
@@ -137,6 +140,11 @@ type Settings struct {
 	HideFromRecents bool     `json:"hideFromRecents,omitempty"`
 	NoBootStart     bool     `json:"noBootStart,omitempty"`
 	NoNotifySpeed   bool     `json:"noNotifySpeed,omitempty"`
+
+	// iOS. VPNOnDemand has the system bring the VPN back by itself when the
+	// network returns or changes (断线后自动接管), from the next time the
+	// VPN is turned on.
+	VPNOnDemand bool `json:"vpnOnDemand,omitempty"`
 
 	// The core's options, the 设置 window's; their keys sit at this level.
 	core.Options
@@ -290,22 +298,23 @@ func PolicyLooser(from, to string) bool {
 var LogLevels = []string{"debug", "info", "warning", "error", "silent"}
 
 var Defaults = Settings{
-	Language:       "zh",
-	Accent:         "#DDFB4C",
-	Appearance:     "system",
-	Borders:        "straight",
-	Skin:           "paper",
-	MCPPolicy:      "ask",
-	ToggleShortcut: DefaultToggleShortcut(runtime.GOOS),
-	SystemProxy:    true,
-	Paused:         true,
-	Mode:           "rule",
-	MixedPort:      7899,
-	Bypass:         []string{"localhost", "127.0.0.1", "*.local", "169.254/16", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "timestamp.apple.com"},
-	LogLevel:       "info",
-	TestURL:        "http://cp.cloudflare.com/generate_204",
-	DownloadURL:    "https://speed.cloudflare.com/__down?bytes=50000000",
-	Options:        core.DefaultOptions,
+	Language:              "zh",
+	Accent:                "#DDFB4C",
+	Appearance:            "system",
+	Borders:               "straight",
+	Skin:                  "paper",
+	MCPPolicy:             "ask",
+	SubscriptionUserAgent: "clash.meta/v1.19.34",
+	ToggleShortcut:        DefaultToggleShortcut(runtime.GOOS),
+	SystemProxy:           true,
+	Paused:                true,
+	Mode:                  "rule",
+	MixedPort:             7899,
+	Bypass:                []string{"localhost", "127.0.0.1", "*.local", "169.254/16", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "timestamp.apple.com"},
+	LogLevel:              "info",
+	TestURL:               "http://cp.cloudflare.com/generate_204",
+	DownloadURL:           "https://speed.cloudflare.com/__down?bytes=50000000",
+	Options:               core.DefaultOptions,
 }
 
 // DefaultToggleShortcut is the shortcut that shows the window until one
@@ -383,6 +392,12 @@ func Decode(b []byte) (Settings, error) {
 	if s.DownloadURL == "" {
 		s.DownloadURL = Defaults.DownloadURL
 	}
+	if slices.Equal(s.Nameservers, []string{"https://cloudflare-dns.com/dns-query", "https://dns.google/dns-query"}) {
+		s.Nameservers = slices.Clone(core.DefaultNameservers)
+	}
+	if slices.Equal(s.DefaultNameservers, []string{"1.1.1.1", "8.8.8.8"}) {
+		s.DefaultNameservers = slices.Clone(core.DefaultOptions.DefaultNameservers)
+	}
 	if s.LogLevel == "" {
 		s.LogLevel = Defaults.LogLevel
 	}
@@ -416,6 +431,7 @@ func (s *Settings) takeMachine(from Settings) {
 	// This phone's apps and its own choices.
 	s.VPNExcluded, s.HideFromRecents, s.NoBootStart = from.VPNExcluded, from.HideFromRecents, from.NoBootStart
 	s.NoNotifySpeed = from.NoNotifySpeed
+	s.VPNOnDemand = from.VPNOnDemand
 }
 
 // Portable is s as it is exported: the settings of the machine are the

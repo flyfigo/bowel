@@ -46,8 +46,8 @@ Import picks package names out of text with any separators, another client's JSO
 
 Bowel runs on Android TVs and TV boxes: it has an entry on the TV's launcher, and on a TV it opens a window of its own, made for the remote. A 32-bit box takes the `-armv7.apk`; see [Install](install.md#install).
 
-- Four pages along the top: **Home** (takeover, where traffic leaves, today's numbers, the mode, and the route groups as cards; OK on a card opens its nodes, OK on a node picks it, Back closes them), **Activity** (who is using Bowel, and what just went out), **Providers** (each source of nodes, OK updates it) and **Settings**.
-- The arrows move the focus from row to row, and the focused element lifts with a shadow. OK presses it, Back goes back.
+- Four pages along the top: **Home** (one control card with the takeover, where traffic leaves and the mode, today's numbers beside it, and the route groups as cards under them; OK on a card opens its nodes, OK on a node picks it, Back closes them), **Activity** (who is using Bowel, and what just went out), **Providers** (each source of nodes, OK updates it) and **Settings**.
+- The arrows move the focus from row to row, and the focused element lifts: a lighter surface with a rim in the theme color, and a shadow. OK presses it, Back goes back.
 - Each page ends with a way to the full page behind it (All connections and the log, All groups and rules, Manage providers, All settings), so everything the app can do stays in reach of the remote.
 - Settings has Set up from a phone, TUN, Share with LAN, Appearance (skin, light and dark, theme color), Nearby Bowels and All settings.
 
@@ -93,7 +93,7 @@ On a phone, four tabs are along the bottom:
 | Provider | Adding and managing Providers |
 | Settings | Takeover, then the settings' pages, grouped as on the desktop, with Background & VPN and Tailscale added; see [Settings reference](settings.md#android) |
 
-- Route groups and their rules are in the Route groups cell on the Control tab: open it, then a group.
+- Route groups and their rules are in the Route groups cell on the Control tab: open it, then a group. To add a rule straight from the home, tap "＋ Add rule", choose a route group, and you are in its "Added by me".
 - The other ways to add a Provider (paste from the clipboard, send a link from a phone, read a QR code with the camera, from a picture or from a picture on the clipboard, choose a file, create a composite node) are under the ＋ beside the add field, with Scan QR as the button next to it.
 - A Provider's own page has Update and Test, and under More: Rename, Move up, Move down, Share and Delete.
 - To reorder route groups on a phone, tap Reorder at the bottom of the list, then the up and down arrows. Providers move up and down from their More.

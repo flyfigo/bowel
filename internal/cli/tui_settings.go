@@ -81,6 +81,10 @@ var settingTexts = map[string]settingText{
 		name:  words{"下载测速文件", "Download test file"},
 		about: words{"「测下载」经节点下载的文件", "The file Downloads fetches through each node"},
 	},
+	"subscriptionUserAgent": {
+		name:  words{"订阅 User-Agent", "Subscription User-Agent"},
+		about: words{"下载订阅时发送的客户端标识；有的服务商会按它放行", "The client identity sent when downloading subscriptions; some services use it to allow access"},
+	},
 	"routeTargets": {
 		name:  words{"路由测速站点", "Route test sites"},
 		about: words{"各路由组自定义的测速站点", "Test sites customized for each route group"},
@@ -104,6 +108,10 @@ var settingTexts = map[string]settingText{
 	"traySpeedTwoLines": {
 		name:  words{"网速分两行显示", "Show the speed on two lines"},
 		about: words{"上传在上、下载在下，在菜单栏里占的宽度更窄", "Upload on top and download below, which takes less room in the menu bar"},
+	},
+	"vpnOnDemand": {
+		name:  words{"断线后自动接管", "Reconnect automatically"},
+		about: words{"iPhone 和 iPad 上，网络恢复或切换后 VPN 自动重连", "On an iPhone or iPad, the VPN reconnects when the network returns or changes"},
 	},
 	"toggleShortcut": {
 		name:  words{"全局快捷键", "Global shortcut"},

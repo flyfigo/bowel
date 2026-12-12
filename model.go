@@ -148,6 +148,7 @@ type Issue struct {
 type Core struct {
 	State   string `json:"state"` // stopped, starting, running, error
 	Version string `json:"version"`
+	Memory  int64  `json:"memory,omitempty"`
 	Error   string `json:"error,omitempty"`
 }
 
@@ -432,16 +433,18 @@ type Usage struct {
 }
 
 type ProviderView struct {
-	ID         string    `json:"id"`
-	Name       string    `json:"name"`
-	Kind       string    `json:"kind"`   // subscription, link, file
-	Source     string    `json:"source"` // masked URL or file path
-	Enabled    bool      `json:"enabled"`
-	AutoUpdate int       `json:"autoUpdate"` // hours, 0 never
-	UpdatedAt  time.Time `json:"updatedAt"`
-	Usage      *Usage    `json:"usage,omitempty"`
-	Error      string    `json:"error,omitempty"`
-	Nodes      int       `json:"nodes"`
+	ID         string `json:"id"`
+	Name       string `json:"name"`
+	Kind       string `json:"kind"`   // subscription, link, file
+	Source     string `json:"source"` // masked URL or file path
+	Enabled    bool   `json:"enabled"`
+	AutoUpdate int    `json:"autoUpdate"` // hours rounded up, 0 never
+	// AutoUpdateMinutes is the interval itself, in minutes; 0 never.
+	AutoUpdateMinutes int       `json:"autoUpdateMinutes"`
+	UpdatedAt         time.Time `json:"updatedAt"`
+	Usage             *Usage    `json:"usage,omitempty"`
+	Error             string    `json:"error,omitempty"`
+	Nodes             int       `json:"nodes"`
 	// Hidden are the nodes the user removed, by their names in the
 	// provider's content; they come back with 恢复.
 	Hidden []string `json:"hidden,omitempty"`
@@ -532,8 +535,9 @@ type MemberView struct {
 // ---- Tick ----
 
 type Tick struct {
-	Down int64 `json:"down"` // bytes per second
-	Up   int64 `json:"up"`
+	Down   int64 `json:"down"` // bytes per second
+	Up     int64 `json:"up"`
+	Memory int64 `json:"memory,omitempty"`
 	// ByRoute is the download rate of each route id.
 	ByRoute   map[string]int64 `json:"byRoute"`
 	Apps      []AppRate        `json:"apps"`

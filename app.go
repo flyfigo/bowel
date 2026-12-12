@@ -169,6 +169,12 @@ type App struct {
 	// winShown is whether the main window is shown, kept from its events
 	// for goroutines that may not wait on the main thread to ask.
 	winShown atomic.Bool
+	// trayTrim releases baked canvases and trims process memory after all
+	// desktop windows stay hidden in the tray for trayTrimAfter.
+	trayTrim *time.Timer
+	// showGen counts calls to showWindow, so a prompt does not hide a
+	// window the user brought back while it waited for an answer.
+	showGen atomic.Uint64
 	// away is whether a phone's app is in the background (app_android.go):
 	// its frames stop there, and so do the polls only the window needs,
 	// while the VPN keeps the process running. Never set on desktops.
@@ -231,6 +237,7 @@ func newApp() (*App, error) {
 	if err != nil {
 		return nil, err
 	}
+	ps.SetUserAgent(st.Get().SubscriptionUserAgent)
 	sets, err := ruleset.Open(storeDir(data, "rulesets", runtime.GOOS))
 	if err != nil {
 		return nil, err
@@ -308,10 +315,11 @@ func newApp() (*App, error) {
 // environment and none of the app's, so there the files live inside the
 // core's directory, and what an earlier version kept beside it is moved
 // in once. A move that fails (a file in use) leaves the files where they
-// were, for the next start to try again.
+// were, for the next start to try again. On iOS the core runs in the VPN's
+// tunnel, which the app can't give an environment either (app_ios.go).
 func storeDir(data, name, goos string) string {
 	old := filepath.Join(data, name)
-	if goos != "windows" {
+	if goos != "windows" && goos != "ios" {
 		return old
 	}
 	dir := filepath.Join(data, "core", name)
@@ -424,7 +432,7 @@ func (a *App) start() {
 	a.upd.notify = a.emit
 	a.loadUpdateOutcome(mygo.App.Version())
 	a.openWindow()
-	if !onAndroid { // a phone has no tray: mygo would only log that it can't
+	if desktopServices() { // a phone has no tray: mygo would only log that it can't
 		a.setupTray()
 	}
 	a.startHotkey()
@@ -457,7 +465,7 @@ func (a *App) openWindow() {
 	// Before the window, so that its first frame already knows what there
 	// is: nothing to list opens on the first-run screen.
 	u.setSnapshot(a.snapshot())
-	u.setup.on = len(u.snap.Providers) == 0
+	u.setup.on.Set(len(u.snap.Peek().Providers) == 0)
 	win := mygo.NewWindow(mygo.WindowOptions{
 		Title: "Bowel", Width: 1060, Height: 760, MinWidth: 960, MinHeight: 660,
 		TitleBarStyle: mygo.TitleBarHidden, StateKey: "main",
@@ -494,13 +502,73 @@ func (a *App) openWindow() {
 	})
 	// The Dock icon is there while a window is: hidden, Moho lives in
 	// the menu bar alone.
-	win.OnShow(func() { a.winShown.Store(true); a.mon.Wake(); a.syncDock() })
-	win.OnHide(func() { a.winShown.Store(false); a.syncDock() })
-	a.winShown.Store(!(a.settings.Get().StartHidden && mygo.App.WasOpenedAtLogin()))
+	win.OnShow(func() { a.winShown.Store(true); a.cancelTrayTrim(); a.mon.Wake(); a.syncDock() })
+	win.OnHide(func() { a.winShown.Store(false); a.armTrayTrim(); a.syncDock() })
+	startHidden := a.settings.Get().StartHidden && mygo.App.WasOpenedAtLogin()
+	a.winShown.Store(!startHidden)
 	a.mu.Lock()
 	a.win = win
 	a.mu.Unlock()
+	if startHidden {
+		a.armTrayTrim()
+	}
 	a.syncDock()
+}
+
+// trayTrimAfter is how long all desktop windows stay hidden in the tray
+// before Bowel drops baked skin canvases and trims OS memory. Runs shortly
+// after MyGo's hidden GPU/atlas reclaim (5 s) so freed buffers are returned
+// together in one pass.
+var trayTrimAfter = 6 * time.Second
+
+func (a *App) armTrayTrim() {
+	a.mu.Lock()
+	if a.trayTrim != nil {
+		a.trayTrim.Stop()
+	}
+	a.trayTrim = time.AfterFunc(trayTrimAfter, a.runTrayTrim)
+	a.mu.Unlock()
+}
+
+func (a *App) cancelTrayTrim() {
+	a.mu.Lock()
+	if a.trayTrim != nil {
+		a.trayTrim.Stop()
+		a.trayTrim = nil
+	}
+	a.mu.Unlock()
+}
+
+func (a *App) runTrayTrim() {
+	if a.winShown.Load() {
+		return
+	}
+	a.mu.Lock()
+	win, u, q := a.win, a.ui, a.quitting
+	a.trayTrim = nil
+	a.mu.Unlock()
+	if q || a.winShown.Load() {
+		return
+	}
+	if u != nil && (u.set.win.Load() != nil || u.clog.win.Load() != nil) {
+		return
+	}
+	if win != nil {
+		done := make(chan struct{})
+		win.Update(func() {
+			defer close(done)
+			if !a.winShown.Load() {
+				clearBakes()
+			}
+		})
+		select {
+		case <-done:
+		case <-time.After(time.Second):
+		}
+	}
+	if !a.winShown.Load() {
+		trimProcessMemory()
+	}
 }
 
 // syncDock shows the Dock icon while the main or settings window is
@@ -525,20 +593,45 @@ func (a *App) syncDock() {
 	}
 }
 
+// promptWindow is the part of the main window showing and tunPrompt need.
+// Tests use a fake so they need no native window or running MyGo loop.
+type promptWindow interface {
+	Show()
+	Focus()
+	Hide()
+	IsVisible() bool
+	IsMinimized() bool
+	FlashFrame(bool)
+	NativeHandle() uintptr
+}
+
 func (a *App) showWindow() {
 	a.mu.Lock()
 	win := a.win
 	a.mu.Unlock()
-	// Back in the Dock before the window shows, so it comes to the front
-	// with the menu bar.
-	if runtime.GOOS == "darwin" {
-		mygo.App.Dock.Show()
+	var w promptWindow
+	if win != nil {
+		w = win
 	}
+	a.showMainWindow(w, func() {
+		// Back in the Dock before the window shows, so it comes to the
+		// front with the menu bar.
+		if runtime.GOOS == "darwin" {
+			mygo.App.Dock.Show()
+		}
+	}, mygo.App.Focus)
+}
+
+// showMainWindow is the shared reopen operation. Its app-level hooks are
+// parameters so tests can use a fake window without a running MyGo loop.
+func (a *App) showMainWindow(win promptWindow, dock, focus func()) {
+	a.showGen.Add(1)
+	dock()
 	if win != nil {
 		win.Show()
 		win.Focus()
 	}
-	mygo.App.Focus()
+	focus()
 }
 
 // onSecondInstance runs when bowel is started again while it runs: the
@@ -574,7 +667,7 @@ func (a *App) pollEvery() time.Duration {
 		return time.Second
 	}
 	// A phone has no menu bar to show the rates in.
-	if st := a.settings.Get(); !onAndroid && st.TraySpeed && (a.takeoverOn(st) || trafficNow(a.tick())) {
+	if st := a.settings.Get(); desktopServices() && st.TraySpeed && (a.takeoverOn(st) || trafficNow(a.tick())) {
 		return traySpeedEvery
 	}
 	return 5 * time.Second
@@ -609,8 +702,12 @@ func addNodes(px, nodes map[string]mihomo.Proxy) {
 func (a *App) loop() {
 	fast := time.NewTicker(2 * time.Second)
 	slow := time.NewTicker(10 * time.Minute)
+	// due asks which subscriptions are due, often enough that one set to
+	// half an hour updates about then; asking reads nothing from disk.
+	due := time.NewTicker(time.Minute)
 	defer fast.Stop()
 	defer slow.Stop()
+	defer due.Stop()
 	a.refresh()
 	last := time.Now()
 	for {
@@ -625,8 +722,10 @@ func (a *App) loop() {
 			}
 			last = time.Now()
 			a.refresh()
+		case <-due.C:
+			a.autoUpdateProviders(time.Now())
 		case <-slow.C:
-			a.autoUpdate()
+			a.autoUpdateRuleSets()
 			a.locateExits(false)
 		}
 	}
@@ -747,8 +846,47 @@ func (a *App) refresh() {
 				a.keepMeasured()
 			}
 		}
+	} else if onIOS && a.core.Status().State == core.Stopped {
+		a.listFileNodes()
 	}
 	a.emit()
+}
+
+// listFileNodes lists the nodes as the enabled providers' files have them,
+// by the names the core gives them (core.NodeSep), while no core runs to
+// list them: on iOS with the VPN off (core.ErrIdle), where every source
+// said 0 节点 and 主控 还没有节点. What only a running core knows of a node
+// (its kind, its tests, which a group has chosen) is not there. The files
+// are read again when the providers change, not at every refresh.
+func (a *App) listFileNodes() {
+	list := a.providers.List()
+	h := fnv.New64a()
+	for _, p := range list {
+		fmt.Fprintf(h, "%s\x00%v\x00%d\x00%d\x00", p.ID, p.Enabled, p.UpdatedAt.UnixNano(), len(p.Hidden))
+	}
+	sig := h.Sum64()
+	a.mu.Lock()
+	same := a.proxies != nil && a.nodesSig == sig
+	a.mu.Unlock()
+	if same {
+		return
+	}
+	nodes, known := map[string][]string{}, map[string]mihomo.Proxy{}
+	for _, p := range list {
+		if !p.Enabled {
+			continue
+		}
+		for _, n := range a.providers.Names(p.ID) {
+			full := n + core.NodeSep + p.ID
+			nodes[p.ID] = append(nodes[p.ID], full)
+			known[full] = mihomo.Proxy{Name: full}
+		}
+	}
+	a.mu.Lock()
+	// The zero time: a core that comes up lists its own at once.
+	a.proxies, a.provNodes, a.nodeProxies, a.nodeHome = maps.Clone(known), nodes, known, map[string]string{}
+	a.nodesSig, a.nodesAt = sig, time.Time{}
+	a.mu.Unlock()
 }
 
 func (a *App) onCoreStatus(s core.Status) {
@@ -844,10 +982,10 @@ func (a *App) lockFallback(s settings.Settings, cs core.Status) bool {
 	return a.takeoverOn(s) && !s.SystemProxy && locks(s) && a.tunLost(s, cs)
 }
 
-// noSystemProxy is onAndroid, which has no system proxy: its takeover is
-// the VPN, TUN's (app_android.go), so nothing here turns one on, whatever
-// a settings file says. A test sets it.
-var noSystemProxy = onAndroid
+// noSystemProxy is onMobile: a phone's system has no system proxy, and its
+// takeover is the VPN, TUN's (app_android.go, app_ios.go), so nothing here
+// turns one on, whatever a settings file says. A test sets it.
+var noSystemProxy = onMobile
 
 // proxyWanted says whether the system proxy is to point at the core: for
 // takeover, for the exit lock while takeover is off, or for the exit lock
@@ -889,6 +1027,7 @@ func (a *App) applyConfigKeep(keep, sameNodes bool) error {
 	}
 	a.dropImported() // a provider's file, or whether it is in use, may have changed
 	s := a.settings.Get()
+	a.core.SetExternalController(s.ExtController, s.ExtSecret)
 	a.useTunCore(s)
 	a.ensureIPv6(s)
 	im := a.importedNow()
@@ -1291,9 +1430,8 @@ func (a *App) setTakeover(on bool) error {
 	defer done()
 	_, err := a.settings.Update(func(s *settings.Settings) {
 		s.Paused = !on
-		if on && !s.SystemProxy && !s.Tun {
-			s.SystemProxy = !onAndroid // Android has no system proxy: the VPN
-			s.Tun = onAndroid
+		if on {
+			firstWay(s)
 		}
 	})
 	if err != nil {
@@ -1302,9 +1440,19 @@ func (a *App) setTakeover(on bool) error {
 	return a.afterTakeover()
 }
 
+// firstWay gives s the way taking over goes by when none is picked yet:
+// the system proxy, or on a phone's system, which has none, TUN, the VPN.
+func firstWay(s *settings.Settings) {
+	if s.SystemProxy || s.Tun {
+		return
+	}
+	s.SystemProxy = !onMobile
+	s.Tun = onMobile
+}
+
 func (a *App) setSystemProxy(on bool) error {
-	if onAndroid {
-		// Android has no system proxy: taking over is the VPN, TUN's.
+	if onMobile {
+		// A phone's system has no system proxy: taking over is the VPN, TUN's.
 		_, _ = a.settings.Update(func(s *settings.Settings) { s.SystemProxy = false })
 		return a.setTun(on)
 	}
@@ -1721,6 +1869,9 @@ func (a *App) updateSettingsAnd(fn func(*settings.Settings), reapply bool) error
 		}
 		return err
 	}
+	if next.SubscriptionUserAgent != old.SubscriptionUserAgent {
+		a.providers.SetUserAgent(next.SubscriptionUserAgent)
+	}
 	i18n.Set(next.Language)
 	if appearanceOf(next) != appearanceOf(old) && !a.headless {
 		mygo.Theme.SetSource(mygo.ThemeSource(appearanceOf(next)))
@@ -1846,7 +1997,7 @@ func (a *App) route(id string) routes.Route {
 // selectNode pins a route group to node; "" sends it back to the fastest.
 func (a *App) selectNode(routeID, node string) error {
 	r := a.route(routeID)
-	if r.ID == "" || !r.NodeGroups() {
+	if r.ID == "" || !r.NodeGroups() && !r.Follows() { // a node picked stops the following
 		return errors.New(i18n.T("没有这条路由", "No such route"))
 	}
 	if a.importedNow() != nil {
@@ -2066,6 +2217,23 @@ func currentNode(px map[string]mihomo.Proxy, r routes.Route) string {
 	return n
 }
 
+// nodeNow is the node route r is on as the snapshot shows it: what the core
+// says, or, with no core running to say (iOS with the VPN off, whose nodes
+// come from the providers' files: listFileNodes), the node the group is
+// fixed to, if the files still hold it. The Flutter app showed it so; a
+// group that chooses its own node has none until a core chooses.
+func nodeNow(px map[string]mihomo.Proxy, r routes.Route, cs core.Status) string {
+	if n := currentNode(px, r); n != "" || cs.State == core.Running {
+		return n
+	}
+	if q := r.Policy; q.Mode == routes.ModeFixed && q.Fixed != "" && !r.Follows() { // the kept strategy is not in use
+		if _, ok := px[q.Fixed]; ok {
+			return q.Fixed
+		}
+	}
+	return ""
+}
+
 // noticeSwitches records a route's automatic group moving off a failed node.
 // What is kept here is the core's own names: how they read is worked out when
 // the note is shown (switchFor), where a.mu is not held and a name that
@@ -2240,6 +2408,20 @@ func (a *App) updateProvider(ctx context.Context, id string) error {
 	return err
 }
 
+// setProviderSource points subscription id at another link, keeping it
+// the same provider to everything that refers to it. The new link is
+// downloaded and checked first; if it won't do, nothing changes.
+func (a *App) setProviderSource(ctx context.Context, id, src string) error {
+	done := a.begin("provider:" + id)
+	defer done()
+	if _, err := a.providers.SetSource(ctx, a.http, id, src); err != nil {
+		return errors.New(redact(err, src))
+	}
+	err := a.applyConfig()
+	go a.healthCheck(id)
+	return err
+}
+
 func (a *App) updateAll(ctx context.Context) error {
 	done := a.begin("providers")
 	defer done()
@@ -2257,17 +2439,34 @@ func (a *App) updateAll(ctx context.Context) error {
 	return errors.Join(errs...)
 }
 
+// autoUpdate downloads the subscriptions and the rule sets that are due.
 func (a *App) autoUpdate() {
-	ids := a.providers.Due(time.Now())
+	a.autoUpdateProviders(time.Now())
+	a.autoUpdateRuleSets()
+}
+
+// autoUpdateProviders downloads the subscriptions that are due, and has the
+// core load them only if one of them came back different. Loading is a
+// reload of the core's config: every node is tested again and every
+// connection through a subscription's node is closed, which a subscription
+// checked each half hour must not cost when it says what it said (#460).
+// It reports whether the core was given a new config.
+func (a *App) autoUpdateProviders(now time.Time) bool {
+	ids := a.providers.Due(now)
+	changed := false
 	for _, id := range ids {
-		if _, err := a.providers.Update(context.Background(), a.http, id); err != nil {
+		_, diff, err := a.providers.UpdateChanged(context.Background(), a.http, id)
+		if err != nil {
 			log.Println("auto update:", err)
 		}
+		changed = changed || diff
 	}
-	if len(ids) > 0 {
+	if changed {
 		_ = a.applyConfig()
+	} else if len(ids) > 0 {
+		a.emit() // when it was updated, its usage, or why it failed
 	}
-	a.autoUpdateRuleSets()
+	return changed
 }
 
 func (a *App) setProviderEnabled(id string, on bool) error {
@@ -2300,8 +2499,10 @@ func (a *App) moveProvider(id, to string) error {
 	return a.applyConfig()
 }
 
-func (a *App) setAutoUpdate(id string, hours int) error {
-	_, err := a.providers.SetAutoUpdate(id, hours)
+// setAutoUpdate sets how often a subscription updates by itself, in
+// minutes; 0 never.
+func (a *App) setAutoUpdate(id string, minutes int) error {
+	_, err := a.providers.SetAutoUpdateMinutes(id, minutes)
 	a.emit()
 	return err
 }
@@ -2572,7 +2773,7 @@ func (a *App) rerouteWhere(match func(host, ip, process, path string) bool, keep
 // routeOfGroup maps a mihomo group name (or DIRECT, REJECT) to a route id.
 func (a *App) routeOfGroup(group, rule string) string {
 	for _, r := range a.routes() {
-		if (!r.Direct || r.OwnExit()) && (group == routes.Group(r) || routes.Internal(r, group)) {
+		if (!r.Direct || r.OwnExit() || r.Follows()) && (group == routes.Group(r) || routes.Internal(r, group)) {
 			return r.ID
 		}
 	}
@@ -2784,7 +2985,7 @@ func (a *App) tick() Tick {
 
 func (a *App) buildTick() Tick {
 	n := a.mon.Now()
-	t := Tick{Down: n.Down, Up: n.Up, ByRoute: map[string]int64{}, Active: n.Active,
+	t := Tick{Down: n.Down, Up: n.Up, Memory: n.Memory, ByRoute: map[string]int64{}, Active: n.Active,
 		TodayDown: n.TodayDown, TodayUp: n.TodayUp, MonthDown: n.MonthDown, Apps: []AppRate{}, Events: []Event{},
 		// Only "always" asks the core to look every connection up.
 		AppsUnknown: n.Unnamed && a.settings.Get().FindProcess == "always",
@@ -2927,7 +3128,7 @@ func (a *App) snapshot() Snapshot {
 		Settings: s, ConfigPath: a.core.ConfigPath(), OpenAtLogin: openAtLogin, LoginNeedsAdmin: loginAdmin, RuleSets: a.ruleSetViews(s),
 		ControllerTCP: a.core.TCPAddr(),
 		CanUndoImport: a.canUndoImport(),
-		Core:          Core{State: string(cs.State), Version: cs.Version, Error: cs.Error},
+		Core:          Core{State: string(cs.State), Version: cs.Version, Memory: a.mon.Now().Memory, Error: cs.Error},
 		Routes:        []RouteView{},
 		Nodes:         []NodeView{},
 		Providers:     []ProviderView{},
@@ -3080,8 +3281,8 @@ func (a *App) snapshot() Snapshot {
 			rv.Locked, rv.Refused, rv.Unheld = true, guard && held, !held
 		}
 		if !r.Direct {
-			rv.Policy, rv.Auto = r.Policy, r.Policy.Mode == routes.ModeAuto
-			rv.Node = a.listedNode(currentNode(px, r), provNodes)
+			rv.Policy, rv.Auto = r.Policy, r.Policy.Mode == routes.ModeAuto && !r.Follows()
+			rv.Node = a.listedNode(nodeNow(px, r, cs), provNodes)
 			if rv.Node == "DIRECT" {
 				rv.Node = ""
 			}
@@ -3102,7 +3303,9 @@ func (a *App) snapshot() Snapshot {
 				}
 				rv.Download = d
 			}
-			rv.Broken = brokenWhy(r.Policy, snap.Nodes, r.ID)
+			if !r.Follows() { // the default route's own says why
+				rv.Broken = brokenWhy(r.Policy, snap.Nodes, r.ID)
+			}
 			if rv.Broken == "" && rv.Locked && noneAlive(snap.Nodes, r.ID) {
 				rv.Broken = "all" // the lock leaves it REJECT where another group would go direct
 			}
@@ -3120,7 +3323,7 @@ func (a *App) snapshot() Snapshot {
 
 	// Exit and the user's place.
 	if def := a.route(routes.Default); !def.Direct || def.Policy.Direct && s.Mode == "global" {
-		if n := a.listedNode(currentNode(px, def), provNodes); n != "" && n != "DIRECT" {
+		if n := a.listedNode(nodeNow(px, def, cs), provNodes); n != "" && n != "DIRECT" {
 			snap.Exit = &Exit{Node: n, Where: view(n).Where}
 		}
 	}
@@ -3365,7 +3568,7 @@ speed:
 
 func (a *App) providerView(p provider.Provider) ProviderView {
 	v := ProviderView{ID: p.ID, Name: p.Name, Kind: string(p.Kind), Source: maskSource(p), Enabled: p.Enabled,
-		AutoUpdate: p.AutoUpdate, UpdatedAt: p.UpdatedAt, Error: p.Error, Hidden: p.Hidden}
+		AutoUpdate: (p.IntervalMinutes() + 59) / 60, AutoUpdateMinutes: p.IntervalMinutes(), UpdatedAt: p.UpdatedAt, Error: p.Error, Hidden: p.Hidden}
 	v.Routing = a.providerRouting(p)
 	if ch := p.Chain; ch != nil {
 		_, kind := a.providers.Landing(p.ID)

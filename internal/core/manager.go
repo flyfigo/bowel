@@ -57,6 +57,12 @@ type Status struct {
 // ErrClosed is what starting a core says after Close.
 var ErrClosed = errors.New("the core manager is closed")
 
+// ErrIdle is Spawn's word that no core is to run for the config now: on
+// iOS the core runs in the VPN's tunnel, and with the VPN off there is
+// none. The manager is then Stopped, not Failed, and starting it is no
+// error.
+var ErrIdle = errors.New("no core is to run now")
+
 // StartError is a core that did not come up, as against a config it
 // refused or a reload that failed: the one failure another executable may
 // not have. It reads as the error it holds.
@@ -121,32 +127,35 @@ type Manager struct {
 	// (TunKey), nor take TUN up or down: whether it reads the VPN's
 	// descriptor is fixed at its start.
 	Renew func(cfg []byte) bool
+	// Tester, if set, checks a config file in place of `mihomo -t` (Test):
+	// an iOS app can run no core of its own to ask.
+	Tester func(path string) error
 
 	// applyMu makes Apply one at a time: two at once share the file the
 	// next config is written to, and one would rename it from under the
 	// other (a command that arrives while the first config is applied).
 	applyMu sync.Mutex
 
-	mu        sync.Mutex
-	cmd       Process
-	spawned   bool // cmd is Spawn's: its log comes from the controller
-	exited    chan struct{}
-	client    *mihomo.Client
-	status    Status
-	listenErr string // the proxy port the running core could not open
-	tunErr    string // why the running core could not bring the TUN device up
+	mu           sync.Mutex
+	cmd          Process
+	spawned      bool // cmd is Spawn's: its log comes from the controller
+	exited       chan struct{}
+	client       *mihomo.Client
+	status       Status
+	listenErr    string    // the proxy port the running core could not open
+	tunErr       string    // why the running core could not bring the TUN device up
 	loading      bool      // see Loading
 	loadingUntil time.Time // when loading stops being believed, if the core never answers again (see Loading)
 	loaded       []byte    // the config the running core loaded in full; nil when not known (see Loaded)
-	timing    ApplyTiming
-	stopping  bool
-	closed    bool // by Close
-	detached  bool // by Detach: the core runs on, and is not this manager's
-	cancel    context.CancelFunc
+	timing       ApplyTiming
+	stopping     bool
+	closed       bool // by Close
+	detached     bool // by Detach: the core runs on, and is not this manager's
+	cancel       context.CancelFunc
 
 	// The controller's address: a unix socket, or TCP with a secret on
 	// Windows, kept from run to run (tcpController).
-	socket, tcpAddr, secret string
+	socket, tcpAddr, secret, privateAddr, privateSecret string
 
 	logs logRing
 }
@@ -188,16 +197,27 @@ func New(bin, dir string) (*Manager, error) {
 		return nil, err
 	}
 	m := &Manager{Bin: bin, Dir: dir, status: Status{State: Stopped}}
-	socket := filepath.Join(dir, "mihomo.sock")
-	// Unix socket paths are limited to ~104 bytes; fall back to TCP.
-	if runtime.GOOS == "windows" || len(socket) > 100 {
-		if err := m.tcpController(); err != nil {
-			return nil, err
-		}
-	} else {
+	if socket, unix := controllerSocket(dir, runtime.GOOS); unix {
 		m.socket = socket
+	} else if err := m.tcpController(); err != nil {
+		return nil, err
 	}
 	return m, nil
+}
+
+// controllerSocket is the controller's unix socket for a core whose folder
+// is dir, and whether it has one: not on Windows, nor where the path is
+// too long for a unix socket (about 104 bytes), which use TCP. On iOS the
+// folder is in the App Group's container, 88 bytes deep
+// (/private/var/mobile/Containers/Shared/AppGroup/<UUID>/core), where
+// "mihomo.sock" would be 100: the Flutter app's tunnel's short name there.
+func controllerSocket(dir, goos string) (string, bool) {
+	name := "mihomo.sock"
+	if goos == "ios" {
+		name = "c.sock"
+	}
+	socket := filepath.Join(dir, name)
+	return socket, goos != "windows" && len(socket) <= 100
 }
 
 // controllerFile keeps the TCP controller's address and secret, so that
@@ -220,6 +240,7 @@ func (m *Manager) tcpController() error {
 		}
 		if free || liveCore(m.pidFile()) != 0 {
 			m.tcpAddr, m.secret = s.Addr, s.Secret
+			m.privateAddr, m.privateSecret = m.tcpAddr, m.secret
 			return nil
 		}
 	}
@@ -228,6 +249,7 @@ func (m *Manager) tcpController() error {
 		return err
 	}
 	m.tcpAddr, m.secret = "127.0.0.1:"+strconv.Itoa(port), randomHex(16)
+	m.privateAddr, m.privateSecret = m.tcpAddr, m.secret
 	b, _ := json.Marshal(saved{m.tcpAddr, m.secret})
 	return os.WriteFile(path, b, 0o600)
 }
@@ -243,6 +265,8 @@ func (m *Manager) ConfigPath() string { return filepath.Join(m.Dir, "config.yaml
 // ControllerFields are the config keys that point mihomo's controller
 // where this manager expects it, overriding those of the profile.
 func (m *Manager) ControllerFields() map[string]any {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	if m.socket != "" {
 		return map[string]any{
 			"external-controller":      "",
@@ -259,12 +283,29 @@ func (m *Manager) ControllerFields() map[string]any {
 // TCPAddr is the controller's TCP address when Moho fell back to TCP, ""
 // on the unix socket.
 func (m *Manager) TCPAddr() string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	if m.socket != "" {
 		return ""
 	}
 	return m.tcpAddr
 }
 
+// SetExternalController makes the dashboard controller use addr and secret.
+// An empty address restores the manager's private controller address.
+func (m *Manager) SetExternalController(addr, secret string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.socket != "" || addr == "" {
+		if addr == "" && m.privateAddr != "" {
+			m.tcpAddr, m.secret = m.privateAddr, m.privateSecret
+		}
+		return
+	}
+	m.tcpAddr, m.secret = addr, secret
+}
+
+// newClient returns the client for the controller currently written to config.
 func (m *Manager) newClient() *mihomo.Client {
 	if m.socket != "" {
 		return mihomo.NewUnix(m.socket)
@@ -330,6 +371,9 @@ func (m *Manager) setStatus(s Status) {
 
 // Test checks a config file with `mihomo -t`, without starting anything.
 func (m *Manager) Test(path string) error {
+	if m.Tester != nil {
+		return m.Tester(path)
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	cmd := nowindow.CommandContext(ctx, m.source(), "-t", "-d", m.Dir, "-f", path)
@@ -608,6 +652,10 @@ func (m *Manager) run() error {
 	var tail *logTail
 	if m.Spawn != nil {
 		p, err := m.Spawn(m.Bin)
+		if errors.Is(err, ErrIdle) {
+			m.setStatus(Status{State: Stopped})
+			return nil
+		}
 		if err != nil {
 			return fail(err)
 		}
@@ -1191,8 +1239,22 @@ func (m *Manager) Args() (args []string, dir string, env []string) {
 	return []string{"-d", m.Dir, "-f", m.ConfigPath()}, m.Dir, m.env()
 }
 
+// Default Go GC knobs for the mihomo core process unless the user's
+// environment overrides them: keeps the core's idle heap tight without
+// capping live memory (GOMEMLIMIT is soft).
+const (
+	CoreMemLimit = "64MiB"
+	CoreGOGC     = "50"
+)
+
 func (m *Manager) env() []string {
 	env := os.Environ()
+	if os.Getenv("GOMEMLIMIT") == "" {
+		env = append(env, "GOMEMLIMIT="+CoreMemLimit)
+	}
+	if os.Getenv("GOGC") == "" {
+		env = append(env, "GOGC="+CoreGOGC)
+	}
 	if len(m.SafePaths) > 0 {
 		env = append(env, "SAFE_PATHS="+strings.Join(m.SafePaths, string(os.PathListSeparator)))
 	}

@@ -10,9 +10,12 @@ import (
 	"context"
 	"encoding/base64"
 	"math"
+	"reflect"
 	"slices"
+	"sync"
 	"time"
 
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
 	"github.com/oboo/moho/internal/geo"
@@ -171,10 +174,9 @@ func landDots(pr projection, r ui.Rect, pitch, ax0, ay0 float32, dot func(x, y f
 type mapView struct {
 	zoom       float64
 	dlon, dlat float64
-	moved      bool // by the pointer since the last frame: the map follows at once
-	press      *mapPress
 }
 
+// mapPress is a press on the expanded map, which a drag pans.
 type mapPress struct {
 	x, y    float32 // where it went down
 	dragged bool
@@ -236,87 +238,83 @@ func (v *mapView) clamp(fit projection) {
 
 // mapInput pans the expanded map as the pointer drags it or two fingers
 // scroll it, and zooms it as they pinch or a mouse wheel turns; a click
-// that doesn't drag folds it up.
-func (u *UI) mapInput(e ui.Element, fit projection, box ui.Rect) {
-	v := &u.home.mapView
-	e.Cursor(ui.CursorGrab)
-	if v.press != nil && v.press.dragged {
-		e.Cursor(ui.CursorGrabbing)
+// that doesn't drag folds it up. fitted is where the map fits the places
+// now.
+func (u *UI) mapInput(e ui.Element, fitted func() projection, box ui.Rect) {
+	h := &u.hero
+	dragging := ui.NewSignal(false)
+	e.Style(style.Cursor(func() style.CursorShape {
+		if dragging.Get() {
+			return style.CursorGrabbing
+		}
+		return style.CursorGrab
+	}))
+	// change moves the view, which the map then follows at once.
+	change := func(fn func(v *mapView)) {
+		v := h.mapView.Peek()
+		fn(&v)
+		h.mapMoved = true
+		h.mapView.Set(v)
 	}
-	e.HandleInput(func(ev ui.InputEvent) bool {
+	e.OnPointer(func(ev ui.PointerEvent) {
 		switch ev.Kind {
-		case ui.InputPointerDown:
-			if ev.Button != 0 {
-				return false
+		case ui.PointerPress:
+			if ev.Button == 0 {
+				h.mapPress = &mapPress{x: ev.X, y: ev.Y}
 			}
-			v.press = &mapPress{x: ev.X, y: ev.Y}
-		case ui.InputPointerMove:
-			pr := v.press
+		case ui.PointerMove:
+			pr := h.mapPress
 			if pr == nil || ev.Button != 0 {
-				return false
+				return
 			}
 			dx, dy := ev.X-pr.x, ev.Y-pr.y
 			if !pr.dragged && dx*dx+dy*dy < 16 {
-				return true
+				return
 			}
 			pr.dragged = true
-			v.pan(fit, box.W, box.H, dx, dy)
-			pr.x, pr.y, v.moved = ev.X, ev.Y, true
-		case ui.InputPointerUp:
-			pr := v.press
-			v.press = nil
-			if pr == nil {
-				return false
+			dragging.Set(true)
+			change(func(v *mapView) { v.pan(fitted(), box.W, box.H, dx, dy) })
+			pr.x, pr.y = ev.X, ev.Y
+		case ui.PointerRelease, ui.PointerCancel:
+			pr := h.mapPress
+			h.mapPress = nil
+			dragging.Set(false)
+			if pr != nil && !pr.dragged && ev.Kind == ui.PointerRelease {
+				u.home.fold()
 			}
-			if !pr.dragged && !ev.Canceled {
-				u.home.x = ""
-			}
-		case ui.InputScroll:
-			if ev.Precise && ev.Mods&ui.Ctrl == 0 {
-				v.pan(fit, box.W, box.H, -ev.DX, -ev.DY)
-			} else {
-				v.zoomAt(fit, box.W, box.H, ev.X, ev.Y, math.Exp(float64(-ev.DY)*.004))
-			}
-			v.moved = true
-		case ui.InputZoom:
-			v.zoomAt(fit, box.W, box.H, ev.X, ev.Y, float64(ev.Scale))
-			v.moved = true
-		default:
-			return false
 		}
+	})
+	e.OnScroll(func(ev ui.ScrollEvent) bool {
+		change(func(v *mapView) {
+			if ev.Precise && ev.Mods&ui.Ctrl == 0 {
+				v.pan(fitted(), box.W, box.H, -ev.DX, -ev.DY)
+			} else {
+				v.zoomAt(fitted(), box.W, box.H, ev.X, ev.Y, math.Exp(float64(-ev.DY)*.004))
+			}
+		})
 		return true
+	})
+	e.OnPinch(func(ev ui.Pinch) {
+		change(func(v *mapView) { v.zoomAt(fitted(), box.W, box.H, ev.X, ev.Y, float64(ev.Scale)) })
 	})
 }
 
 // mapPitch is how far apart the land dots are, in DIPs.
 const mapPitch = 7
 
-func (u *UI) mapCell(c *ui.Context, p *pal, v string, box ui.Rect) {
-	s := u.snap
-	phone := onPhone(c)
-	// On a phone, not taken over, the routes and their exits show as they
-	// are, not grayed (only the state line says it is off); nothing moves
-	// along them, as nothing goes.
-	flowing := s.Takeover.On
-	on := flowing || phone
-	// What to draw.
-	var you *Place
-	if s.You != nil {
-		you = s.You.Place
-	}
-	type arc struct {
-		route, color string
-		node         NodeView
-		place        *Place
-		share        float64
-		live         bool
-	}
-	var arcs []arc
-	var places []*Place
-	if you != nil {
-		places = append(places, you)
-	}
-	for _, r := range s.Routes {
+// mapArc is a route's arc on the map, as the snapshot has it.
+type mapArc struct {
+	route string
+	node  NodeView
+	place *Place
+	share float64
+	live  bool
+}
+
+// mapArcs are the arcs of the routes that leave through a node.
+func (u *UI) mapArcs(phone bool) []mapArc {
+	var arcs []mapArc
+	for _, r := range u.snap.Get().Routes {
 		if r.Direct {
 			continue
 		}
@@ -324,22 +322,33 @@ func (u *UI) mapCell(c *ui.Context, p *pal, v string, box ui.Rect) {
 		if !ok {
 			continue
 		}
-		u.see(n.Name, r.Main.URL)
-		a := arc{route: r.ID, node: n.On(r.ID), place: n.Where.Place, share: r.Share, live: u.active(r.ID) || phone && u.inMode(r.ID)}
-		arcs = append(arcs, a)
-		if a.place != nil {
-			places = append(places, a.place)
-		}
+		arcs = append(arcs, mapArc{route: r.ID, node: n.On(r.ID), place: n.Where.Place, share: r.Share, live: u.active(r.ID) || phone && u.inMode(r.ID)})
 	}
-	around := 120.0
-	if you != nil {
-		around = you.Lon
-	}
+	return arcs
+}
+
+// mapModel is what the map draws, worked out from the snapshot: the
+// places, the arcs to them, and the view that fits them. Where they are
+// drawn eases to it as the map paints (paintEase).
+type mapModel struct {
+	you         *Place
+	arcs        []mapArc
+	around      float64
+	span        float32
+	fitted      projection // where the places fit
+	target      projection // fitted, panned and zoomed
+	on, flowing bool
+	exit        NodeView
+	exitOK      bool
+}
+
+// fitMap works out where the map shows the places for a view v in box.
+func fitMap(places []*Place, around float64, v string, box ui.Rect, legendW float32) (projection, float32) {
 	// Expanded, the route cards take the right 300 DIPs: fit the places left of them.
 	span := float32(1)
 	if v == "expanded" && box.W > 600 {
 		span = (box.W - 300) / box.W
-	} else if lw := u.home.legendW; v != "expanded" && lw > 0 && box.W > 3*lw {
+	} else if lw := legendW; v != "expanded" && lw > 0 && box.W > 3*lw {
 		// The legend takes the right of the map: fit the places left of it.
 		span = (box.W - lw - 28) / box.W
 	}
@@ -367,90 +376,32 @@ func (u *UI) mapCell(c *ui.Context, p *pal, v string, box ui.Rect) {
 			fitted.lon0, fitted.lon1 = fitted.lon0-grow, fitted.lon1+grow
 		}
 	}
+	return fitted, span
+}
 
-	h := &u.home
-	e := ui.Box(c.Key("map")).Fill()
-	target := fitted
-	if v == "expanded" {
-		target = fitted.view(h.mapView)
-		u.mapInput(e, fitted, box)
-	} else {
-		h.mapView = mapView{}
-	}
-	// The view eases to where it fits the places, and follows the pointer
-	// at once; so do the places on it, by their degrees, so that they
-	// stay on their land.
-	ease := ui.Animation{Duration: 700 * time.Millisecond, Ease: ui.CubicBezier(.32, .86, .22, 1)}
-	follow := func(name string, v float64) float64 {
-		if h.mapView.moved {
-			return float64(e.Jump(name, float32(v)))
-		}
-		return float64(e.AnimateTo(name, float32(v), ease))
-	}
-	pr := target
-	pr.lon0, pr.lon1 = follow("lon0", target.lon0), follow("lon1", target.lon1)
-	pr.lat0, pr.lat1 = follow("lat0", target.lat0), follow("lat1", target.lat1)
-	// A place on pr, by its degrees as they ease; one not known stays
-	// at (fx, fy) of the view.
-	place := func(key string, pl *Place, fx, fy float64) (float32, float32) {
-		lat, lon := target.lat1-fy*(target.lat1-target.lat0), target.lon0+fx/float64(span)*(target.lon1-target.lon0)
-		if pl != nil {
-			lat, lon = pl.Lat, unwrap(pl.Lon, around)
-		}
-		return pr.at(follow("lat"+key, lat), follow("lon"+key, lon))
-	}
-	yx, yy := place("you", you, .5, .55)
-	type drawn struct {
-		x, y   float32
-		w, a   *paintEase // eased as the map paints (paintEase)
-		col    ui.Color
-		label  string
-		known  bool
-		head   bool
-		route  string
-		wv, av float32 // w and a as painted now
-		draw   float32 // how much of the arc is drawn, 0–1
-		off    float32 // where its comets are in the flow's cycle
-	}
-	var ds []drawn
-	ex, exOK := u.exitNode()
-	for i, a := range arcs {
-		label, known := i18n.T("定位中…", "Locating…"), false
-		if a.node.Where.Source != "locating" {
-			label = i18n.T("位置未知", "Unknown location")
-		}
-		if a.place != nil {
-			label, known = geo.Display(a.place.City), true
-		}
-		tx, ty := place(a.route, a.place, .64, .8)
-		w, al := float32(1), float32(.3)
-		if a.live {
-			// Thicker with traffic, but a hairline still: 1.2 to 4 px.
-			w, al = 1.2+float32(a.share)*2.8, .9
-		}
-		if !on {
-			w, al = 0, 0
-		}
-		draw := float32(0)
-		if on {
-			draw = 1
-		}
-		ds = append(ds, drawn{
-			draw: e.AnimateTo("d"+a.route, draw, ui.Animation{Duration: 1100 * time.Millisecond, Ease: ui.CubicBezier(.45, 0, .2, 1)}),
-			off:  float32(i) * .37,
-			x:    tx, y: ty,
-			w: h.paintEase(v+"/w"+a.route, w), a: h.paintEase(v+"/a"+a.route, al),
-			col: p.routeColor(a.route), label: label, known: known, route: a.route,
-			head: exOK && a.place != nil && ex.Where.Place != nil && ex.Where.Place.City == a.place.City,
+// mapCard is what a route's card on the expanded map shows.
+type mapCard struct {
+	node  NodeView
+	route string
+}
+
+// mapCell is the map in a cell of view v, box as the board built it; the
+// board builds it again when they change. What it shows follows the
+// snapshot: the arcs and places as the map paints, the cards and the
+// legend as lists.
+func (u *UI) mapCell(p *pal, v string, box ui.Rect) {
+	c := ui.Current()
+	h := &u.hero
+	phone := ui.Untrack(onPhone)
+	expanded := v == "expanded"
+	if !expanded {
+		// Only the open map moves: one that isn't is where it fits, and
+		// opens again there.
+		ui.Watch(func() bool { return h.mapView.Get() != (mapView{}) }, func(moved, _ bool) {
+			if moved {
+				h.mapView.Set(mapView{})
+			}
 		})
-	}
-	// Only now: the places above follow the pointer as the view does.
-	h.mapView.moved = false
-	// The land's dots are laid out from you; where you are not known, you
-	// stay put in the view, so they go from 0°, 0° to move with the map.
-	anchorX, anchorY := pr.at(0, 0)
-	if you != nil {
-		anchorX, anchorY = yx, yy
 	}
 	small := box.W < 300 || box.H < 170
 	// On a phone's board the map is a strip at the top, with the speed in
@@ -460,59 +411,183 @@ func (u *UI) mapCell(c *ui.Context, p *pal, v string, box ui.Rect) {
 	// side is left out, the exit's first, then 你's, then the others'.
 	strip := phone && v == "normal"
 	bare := small && !strip // marks with no names, but the exit's
-	// The caption and the legend, or the route cards, as last laid out:
-	// the names on the map keep off them.
-	var keepOff []ui.Rect
-	// The skin's map surface holds still where the window is not in use.
-	still := !c.WindowActive()
-	grid := e.AnimateTo("grid", map[bool]float32{true: .6, false: .25}[on], ease)
 	// What the map is drawn on: the cell's paper, or the sheet it opens to.
 	ground := p.paper
-	if v == "expanded" {
+	if expanded {
 		ground = p.sheet
 	}
 	// plate lays a name on a patch of that ground, so the land's dots and
 	// the lines do not run through its letters.
 	plate := func(s ui.Span) ui.Span {
-		s.Background, s.Radius, s.PaddingX, s.PaddingY = ground.Alpha(.86), p.r(3), 3, 1
+		s.Style = style.Of(s.Style, style.Background(ground.Alpha(.86)), style.Radius(p.r(3)), style.Padding(1, 3))
 		return s
 	}
 
-	// The land (and the skin's surface) and what goes over it are two
-	// drawings: a frame that only paints again, for the comets, paints
-	// what moves and leaves the land's thousands of dots as they were.
-	paint := func(pt *ui.Painter, r ui.Rect, land bool) {
-		if tvNoMap() {
-			return // a TV shows the numbers, not the map (ui_tv_plain.go)
+	arcs := ui.NewMemoFunc(func() []mapArc { return u.mapArcs(phone) }, func(a, b []mapArc) bool { return reflect.DeepEqual(a, b) })
+	e := ui.Box().Key("map").Style(style.Width(style.Fill), style.Height(style.Fill))
+	var landEl, staticEl, motionEl ui.Element
+	e.Children(func() {
+		fill := style.Of(style.Position(style.Absolute), style.Left(0), style.Top(0), style.Width(style.Fill), style.Height(style.Fill))
+		landEl = ui.Box().Key("map-land").Style(fill).IgnoreInput(true).AccessHidden(true)
+		staticEl = ui.Box().Key("map-arcs").Style(fill).IgnoreInput(true).AccessHidden(true)
+		motionEl = ui.Box().Key("map-motion").Style(fill).IgnoreInput(true).AccessHidden(true)
+	})
+	repaintAll := func() {
+		landEl.Repaint()
+		staticEl.Repaint()
+		motionEl.Repaint()
+	}
+
+	// The model, worked out again as the snapshot, the view or the legend
+	// changes; the eased values head for it, and the map paints again.
+	var m mapModel
+	ui.Effect(func() {
+		s := u.snap.Get()
+		// On a phone, not taken over, the routes and their exits show as
+		// they are, not grayed (only the state line says it is off);
+		// nothing moves along them, as nothing goes.
+		m = mapModel{arcs: arcs.Get(), flowing: s.Takeover.On, around: 120}
+		m.on = m.flowing || phone
+		var places []*Place
+		if s.You != nil && s.You.Place != nil {
+			m.you = s.You.Place
+			places = append(places, m.you)
+			m.around = m.you.Lon
 		}
-		// shift moves what is drawn by a turn of the world (copies).
-		var shift float32
-		at := func(x, y float32) (float32, float32) { return r.X + x*r.W + shift, r.Y + y*r.H }
-		// What moves on its own, the comets and the pulse around you, moves
-		// with the frame's time and asks for frames that only paint: a
-		// frame that builds the view again would build the whole window,
-		// many times a second, for a few dots.
-		now := pt.Now().UnixMilli()
-		if tvPlain() {
-			now = 0 // a TV's map holds still (ui_tv_plain.go)
+		for _, a := range m.arcs {
+			u.see(a.node.Name, s.route(a.route).Main.URL)
+			if a.place != nil {
+				places = append(places, a.place)
+			}
 		}
-		phase := float32(now%mapFlowPeriod) / mapFlowPeriod
-		comets := false
-		// The land goes round the world, and so do you, the routes and the
-		// places: each is drawn again a turn of the world (360°) to the
-		// left or right wherever that turn shows, as the map is panned far
-		// or zoomed out. The same arcs, at the same eased values, painted
-		// again, not new elements.
-		home, copies, pitch := float32(0), []float32{0}, float32(mapPitch)
+		var legendW float32
+		if !expanded {
+			legendW = h.legendW.Get()
+		}
+		m.fitted, m.span = fitMap(places, m.around, v, box, legendW)
+		m.target = m.fitted
+		if expanded {
+			m.target = m.fitted.view(h.mapView.Get())
+		}
+		m.exit, m.exitOK = u.exitNode()
+		ui.Untrack(func() bool { u.easeMap(v, m); return true })
+		repaintAll()
+	})
+	if expanded {
+		u.mapInput(e, func() projection { return m.fitted }, box)
+	}
+	// The skin's map surface and comets hold still where the window is not in
+	// use, the home tab is hidden behind another tab, or a phone subpage
+	// covers the tabs.
+	active := c.WindowActive()
+	shown := func() bool {
+		if !active.Get() || !u.onPage("home") {
+			return false
+		}
+		if phone && u.phone.router != nil && u.phone.router.Path() != "/" {
+			return false
+		}
+		return true
+	}
+	ui.Watch(shown, func(bool, bool) { repaintAll() })
+
+	// What is laid out over the map, which the names on it keep off: the
+	// stats, the speed on a phone's strip, the cards and the legend.
+	var stats ui.Element
+	var speed ui.Rect
+	cards := map[string]*mapCardEls{}
+	legend := map[string]ui.Element{}
+
+	type drawn struct {
+		x, y   float32
+		col    style.Color
+		label  string
+		known  bool
+		head   bool
+		route  string
+		wv, av float32 // the width and alpha as painted now
+		draw   float32 // how much of the arc is drawn, 0–1
+		off    float32 // where its comets are in the flow's cycle
+	}
+	type mapGeom struct {
+		at      time.Time
+		r       ui.Rect
+		pr      projection
+		yx, yy  float32
+		ds      []drawn
+		anchorX float32
+		anchorY float32
+		grid    float32
+		home    float32
+		copies  []float32
+		pitch   float32
+		easing  bool
+		valid   bool
+	}
+	type cometTrack struct {
+		x1, y1 float32
+		along  func(f float32) (float32, float32)
+		length float32
+		cw     float32
+		col    style.Color
+		off    float32
+	}
+	type motionCache struct {
+		tracks []cometTrack
+		yous   [][2]float32
+		col    style.Color
+	}
+	var geom mapGeom
+	var mc motionCache
+
+	// evalGeom computes the eased map projection, arcs, and world turns once
+	// per frame so landEl and staticEl share the same frame snapshot.
+	evalGeom := func(pt *ui.Painter, r ui.Rect) *mapGeom {
+		now := pt.Now()
+		if geom.valid && geom.at.Equal(now) && geom.r == r {
+			return &geom
+		}
+		ease := func(key string) float32 { return h.eases[key].at(pt) }
+		easing := false
+		for _, pe := range h.eases {
+			easing = easing || pe.moving(pt)
+		}
+		pr := m.target
+		pr.lon0, pr.lon1 = float64(ease("lon0")), float64(ease("lon1"))
+		pr.lat0, pr.lat1 = float64(ease("lat0")), float64(ease("lat1"))
+		place := func(key string) (float32, float32) {
+			return pr.at(float64(ease("lat"+key)), float64(ease("lon"+key)))
+		}
+		yx, yy := place("you")
+		ds := geom.ds[:0]
+		for i, a := range m.arcs {
+			label, known := i18n.T("定位中…", "Locating…"), false
+			if a.node.Where.Source != "locating" {
+				label = i18n.T("位置未知", "Unknown location")
+			}
+			if a.place != nil {
+				label, known = geo.Display(a.place.City), true
+			}
+			tx, ty := place(a.route)
+			ds = append(ds, drawn{
+				draw: ease("d" + a.route), off: float32(i) * .37,
+				x: tx, y: ty,
+				wv: ease(v + "/w" + a.route), av: ease(v + "/a" + a.route),
+				col: p.routeColor(a.route), label: label, known: known, route: a.route,
+				head: m.exitOK && a.place != nil && m.exit.Where.Place != nil && m.exit.Where.Place.City == a.place.City,
+			})
+		}
+		anchorX, anchorY := pr.at(0, 0)
+		if m.you != nil {
+			anchorX, anchorY = yx, yy
+		}
+		home, copies, pitch := float32(0), append(geom.copies[:0], 0), float32(mapPitch)
 		if world := r.W * pr.spanOr1() * float32(360/(pr.lon1-pr.lon0)); world > 0 && !math.IsInf(float64(world), 0) {
-			// The dots fill a turn of the world a whole number of times
-			// over, so that every turn of you sits on one, as the first.
 			pitch = world / max(1, round(world/mapPitch))
 			lo, hi := yx, yx
 			for _, d := range ds {
 				lo, hi = min(lo, d.x), max(hi, d.x)
 			}
-			// Room for the arcs' bulge and the names beside the marks.
 			const room = 180
 			lo, hi = r.X+lo*r.W-room, r.X+hi*r.W+room
 			copies = copies[:0]
@@ -526,7 +601,7 @@ func (u *UI) mapCell(c *ui.Context, p *pal, v string, box ui.Rect) {
 				}
 			}
 			if len(copies) == 0 {
-				copies = []float32{0}
+				copies = append(copies, 0)
 			}
 			home = copies[0]
 			for _, s := range copies {
@@ -535,42 +610,101 @@ func (u *UI) mapCell(c *ui.Context, p *pal, v string, box ui.Rect) {
 				}
 			}
 		}
-		// Land, as dots: one small square each, on whole pixels (a dot
-		// between them blurs to nothing; a path of thousands loses some).
-		const d = 2
-		q := pt.Scale()
-		// The dots are texture, under every word on the map: as far from
-		// the ground in every skin, 1.6:1 with routes drawn and 1.25:1
-		// without, well under the faintest text's 3:1 and more.
-		dot := toContrast(p.ink, ground, 1+float64(grid))
-		shift = home
-		lx, ly := at(anchorX, anchorY)
-		if land {
-			landDots(pr, r, pitch, lx, ly, func(x, y float32) {
-				x, y = round((x-d/2)*q)/q, round((y-d/2)*q)/q
-				pt.Fill(ui.Rect{X: x, Y: y, W: d, H: d}, dot, d/2)
-			})
-			if !small {
-				mapSurface(pt, r, p, still)
-			}
-			return
+		geom = mapGeom{
+			at: now, r: r, pr: pr, yx: yx, yy: yy, ds: ds,
+			anchorX: anchorX, anchorY: anchorY, grid: ease("grid"),
+			home: home, copies: copies, pitch: pitch, easing: easing, valid: true,
 		}
-		// The arcs' width and alpha, eased here so that easing them paints
-		// again rather than building the window.
-		easing := false
-		for i := range ds {
-			ds[i].wv, ds[i].av = ds[i].w.at(pt), ds[i].a.at(pt)
-			easing = easing || ds[i].w.moving(pt) || ds[i].a.moving(pt)
+		return &geom
+	}
+
+	// Land dots and the skin's map surface live on their own child element so
+	// comet frames never repaint thousands of dots.
+	landEl.Draw(func(pt *ui.Painter, r ui.Rect) {
+		if tvNoMap() {
+			return // a TV shows the numbers, not the map (ui_tv_plain.go)
 		}
-		if easing {
+		g := evalGeom(pt, r)
+		if g.easing {
 			pt.AnimationFrame()
 		}
-		if turnsTrace != nil {
-			turnsTrace(copies)
+		const d = 2
+		q := pt.Scale()
+		dot := toContrast(p.ink, ground, 1+float64(g.grid))
+		lx, ly := r.X+g.anchorX*r.W+g.home, r.Y+g.anchorY*r.H
+		landDots(g.pr, r, g.pitch, lx, ly, func(x, y float32) {
+			x, y = round((x-d/2)*q)/q, round((y-d/2)*q)/q
+			pt.Fill(ui.Rect{X: x, Y: y, W: d, H: d}, dot, d/2)
+		})
+		if !small {
+			mapSurface(pt, r, p, !ui.Untrack(shown))
 		}
-		for _, turn := range copies {
-			shift = turn
-			ox, oy := at(yx, yy)
+	})
+
+	// Static arcs, marks, and city labels paint only when the model, view,
+	// eases, or overlays change — never on comet frames.
+	staticEl.Draw(func(pt *ui.Painter, r ui.Rect) {
+		if tvNoMap() {
+			return
+		}
+		g := evalGeom(pt, r)
+		if g.easing {
+			pt.AnimationFrame()
+		}
+		flowing, on := m.flowing, m.on
+		lx, ly := r.X+g.anchorX*r.W+g.home, r.Y+g.anchorY*r.H
+
+		// The stats and the legend, or the cards, as last laid out.
+		var keepOff []ui.Rect
+		if stats.Valid() {
+			st := stats.LayoutBounds()
+			if statsTrace != nil {
+				statsTrace(st)
+			}
+			keepOff = append(keepOff, st)
+		}
+		if strip {
+			// The speed's place is the strip's; the rest is the window's.
+			sp := ui.Rect{X: r.X + speed.X, Y: r.Y + speed.Y, W: speed.W, H: speed.H}
+			if phoneSpeedTrace != nil {
+				phoneSpeedTrace(sp)
+			}
+			keepOff = append(keepOff, sp)
+		}
+		for rid, c := range cards {
+			keepOff = append(keepOff, c.card.LayoutBounds())
+			if cardTrace != nil && c.name.Valid() && c.delay.Valid() {
+				cardTrace(rid, c.name.LayoutBounds(), c.delay.LayoutBounds())
+			}
+		}
+		var rows []ui.Rect
+		for _, a := range m.arcs { // in the legend's order
+			if row, ok := legend[a.route]; ok {
+				rows = append(rows, row.LayoutBounds())
+			}
+		}
+		keepOff = append(keepOff, rows...)
+		if legendTrace != nil && len(legend) > 0 {
+			legendTrace(rows)
+		}
+		if turnsTrace != nil {
+			turnsTrace(g.copies)
+		}
+
+		col := p.ink
+		if !on {
+			col = p.faint
+		}
+		hadTracks := len(mc.tracks) > 0
+		mc.tracks = mc.tracks[:0]
+		mc.yous = mc.yous[:0]
+		mc.col = col
+
+		for _, turn := range g.copies {
+			shift := turn
+			at := func(x, y float32) (float32, float32) { return r.X + x*r.W + shift, r.Y + y*r.H }
+			ox, oy := at(g.yx, g.yy)
+			mc.yous = append(mc.yous, [2]float32{ox, oy})
 			curve := func(d drawn) (float32, float32, float32, float32, float32, float32) {
 				tx, ty := at(d.x, d.y)
 				mx, my := (ox+tx)/2, (oy+ty)/2
@@ -578,63 +712,49 @@ func (u *UI) mapCell(c *ui.Context, p *pal, v string, box ui.Rect) {
 				l := float32(math.Hypot(float64(dx), float64(dy)))
 				return ox, oy, mx - dy*.22, my - l*.28, tx, ty
 			}
-			for _, d := range ds {
+			for _, d := range g.ds {
 				if d.av < .01 || d.draw < .01 {
 					continue
 				}
 				x0, y0, cx, cy, x1, y1 := curve(d)
-				var path ui.Path
-				path.MoveTo(x0, y0).QuadTo(cx, cy, x1, y1).Cap(ui.RoundCap)
-				if d.draw < 1 {
-					path.Trim(0, d.draw)
-				}
 				w := max(d.wv, .5)
 				if !d.known {
+					var path ui.Path
+					path.MoveTo(x0, y0).QuadTo(cx, cy, x1, y1).Cap(ui.RoundCap)
+					if d.draw < 1 {
+						path.Trim(0, d.draw)
+					}
 					path.Dash(0, 3, 5)
 					pt.StrokePath(&path, w, d.col.Alpha(d.av))
 					continue
 				}
-				// Fainter where it leaves you, full at the exit.
-				ang := float32(math.Atan2(float64(x1-x0), float64(y0-y1)) * 180 / math.Pi)
-				pt.StrokePathGradient(&path, w, ui.LinearGradient{From: d.col.Alpha(d.av * .3), To: d.col.Alpha(d.av * .8), Angle: ang})
-				if d.av < .5 || !flowing || d.draw < .99 {
-					continue
-				}
-				// Comets: data on the move, two to an arc, a little quicker in
-				// the middle of the way than at its ends.
-				comets = true
+				// Fainter where it leaves you, full at the exit. Drawn as
+				// three opaque polyline bands (pre-blended with ground) so
+				// GPU renderers (Windows D3D11, macOS Metal, Android GL)
+				// draw map arcs directly with zero mask-atlas allocations
+				// while cards expand/collapse, and software renderers stay
+				// well inside the mask atlas budget.
 				along, length := alongQuad(x0, y0, cx, cy, x1, y1)
-				cw := max(w*.9, 2)
-				for k := 0; k < 2; k++ {
-					t := frac(phase + d.off + float32(k)/2)
-					s := t - .55*float32(math.Sin(2*math.Pi*float64(t)))/(2*math.Pi)
-					fade := min(1, s/.08, (1-s)/.1)
-					// The trail, in pieces that fade towards its tail.
-					const pieces = 6
-					trail := min(.2, 64/max(length, 1))
-					for j := 0; j < pieces; j++ {
-						f0 := s - trail*float32(pieces-j)/pieces
-						f1 := s - trail*float32(pieces-j-1)/pieces
-						if f1 <= 0 {
-							continue
-						}
-						var seg ui.Path
-						seg.MoveTo(x0, y0).QuadTo(cx, cy, x1, y1).Trim(max(f0, 0), f1)
-						q := float32(j+1) / pieces
-						pt.StrokePath(&seg, cw*(.45+.55*q), d.col.Alpha(fade*q*q))
+				const bands = 3
+				stepsPerBand := max(3, min(8, int(length*d.draw/(bands*22))))
+				var pts [9][2]float32
+				for b := 0; b < bands; b++ {
+					t0 := d.draw * float32(b) / bands
+					t1 := d.draw * float32(b+1) / bands
+					for i := 0; i <= stepsPerBand; i++ {
+						t := t0 + (t1-t0)*float32(i)/float32(stepsPerBand)
+						px, py := along(t)
+						pts[i] = [2]float32{px, py}
 					}
-					hx, hy := along(s)
-					var glow, core, glint ui.Path
-					hr := cw/2 + 1.2
-					pt.FillPath(glow.Circle(hx, hy, hr+3), d.col.Alpha(.18*fade))
-					pt.FillPath(core.Circle(hx, hy, hr), d.col.Alpha(fade))
-					pt.FillPath(glint.Circle(hx, hy, max(hr*.45, .9)), ui.RGBA(255, 255, 255, .95*fade))
-					// It lands: a ripple at the exit, as the next one sets off.
-					if t < .3 {
-						u := t / .3
-						var ring ui.Path
-						pt.StrokePath(ring.Circle(x1, y1, 5+11*u), 1.2*(1-u)+.3, d.col.Alpha(.45*(1-u)*(1-u)))
-					}
+					tm := (t0 + t1) * .5
+					col := ground.Mix(d.col, d.av*(.3+.5*tm))
+					pt.StrokePolyline(pts[:stepsPerBand+1], w, col)
+				}
+				if d.av >= .5 && flowing && d.draw >= .99 {
+					mc.tracks = append(mc.tracks, cometTrack{
+						x1: x1, y1: y1, along: along, length: length,
+						cw: max(w*.9, 2), col: d.col, off: d.off,
+					})
 				}
 			}
 			// The places, a mark each. Exits that end on one spot share it and
@@ -642,7 +762,7 @@ func (u *UI) mapCell(c *ui.Context, p *pal, v string, box ui.Rect) {
 			// city (美国 at 洛杉矶), and those not located yet wait together.
 			var marks []*mapMark
 			seen := map[string]bool{}
-			for _, d := range ds {
+			for _, d := range g.ds {
 				if d.av < .05 || seen[d.label] {
 					continue
 				}
@@ -661,12 +781,8 @@ func (u *UI) mapCell(c *ui.Context, p *pal, v string, box ui.Rect) {
 			// below and above where it stays on the map and off the other marks
 			// and names, you, the caption and the legend, or else where it
 			// covers least; the exit in use first.
-			col := p.ink
-			if !on {
-				col = p.faint
-			}
-			youName := plate(ui.Span{Text: p.cap(i18n.T("你", "You")), Font: p.labelFace(), Size: 13, Weight: 700, Color: col})
-			yw, yh := pt.MeasureText(0, youName)
+			youName := plate(ui.Span{Text: p.cap(i18n.T("你", "You")), Style: style.Of(style.Font(p.labelFace()), style.FontSize(13), style.FontWeight(700), style.TextColor(col))})
+			yw, yh := cachedSpanSize(pt, p.labelFace(), 13, 700, true, youName)
 			youDot, youBox := ui.Rect{X: ox - 8, Y: oy - 8, W: 16, H: 16}, ui.Rect{X: ox + 9, Y: oy - 22, W: yw, H: yh}
 			if strip {
 				youBox = ui.Rect{} // placed with the names, below
@@ -752,8 +868,8 @@ func (u *UI) mapCell(c *ui.Context, p *pal, v string, box ui.Rect) {
 					ring.Circle(tx, ty, 9).Dash(0, 2, 3)
 					pt.StrokePath(&ring, 1.5, p.warn)
 					if !bare {
-						span := plate(ui.Span{Text: m.label, Font: p.font, Size: 12, Weight: 700, Color: p.warn})
-						lw, lh := pt.MeasureText(0, span)
+						span := plate(ui.Span{Text: m.label, Style: style.Of(style.Font(p.font), style.FontSize(12), style.FontWeight(700), style.TextColor(p.warn))})
+						lw, lh := cachedSpanSize(pt, p.font, 12, 700, true, span)
 						if b := place(14, lw, lh); b.W > 0 {
 							pt.RichText(b.X, b.Y, 0, span)
 						}
@@ -768,21 +884,19 @@ func (u *UI) mapCell(c *ui.Context, p *pal, v string, box ui.Rect) {
 				if m.head {
 					rad = 6
 				}
-				var dot ui.Path
-				pt.FillPath(dot.Circle(tx, ty, rad), p.paper)
-				var ring ui.Path
+				fillCircle(pt, tx, ty, rad, p.paper)
 				w := float32(1.5)
 				if m.head {
 					w = 2.5
 				}
-				pt.StrokePath(ring.Circle(tx, ty, rad), w, p.ink)
+				strokeCircle(pt, tx, ty, rad, w, p.ink)
 				if !bare || m.head {
 					size, weight := float32(11.5), 600
 					if m.head {
 						size, weight = 13, 700
 					}
-					span := plate(ui.Span{Text: m.label, Font: p.font, Size: size, Weight: weight, Color: p.ink})
-					lw, lh := pt.MeasureText(0, span)
+					span := plate(ui.Span{Text: m.label, Style: style.Of(style.Font(p.font), style.FontSize(size), style.FontWeight(style.Weight(weight)), style.TextColor(p.ink))})
+					lw, lh := cachedSpanSize(pt, p.font, size, weight, true, span)
 					if b := place(10, lw, lh); b.W > 0 {
 						pt.RichText(b.X, b.Y, 0, span)
 					}
@@ -792,166 +906,351 @@ func (u *UI) mapCell(c *ui.Context, p *pal, v string, box ui.Rect) {
 				placeYou()
 			}
 			// You.
-			if youTrace != nil && shift == home {
+			if youTrace != nil && shift == g.home {
 				youTrace(ox, oy, lx, ly)
 			}
-			if mapTrace != nil && shift == home {
+			if mapTrace != nil && shift == g.home {
 				mapTrace(r, append(traced, mapName{"你", youDot, youBox}))
 			}
-			var you ui.Path
 			if p.marker != "" {
 				// A skin with marks of its own has no round dots.
 				pt.Fill(ui.Rect{X: ox - 3, Y: oy - 3, W: 6, H: 6}, col, 0)
 			} else {
-				pt.FillPath(you.Circle(ox, oy, 5), col)
+				fillCircle(pt, ox, oy, 5, col)
 			}
-			pulse := float32(math.Mod(float64(now)/60, 14))
-			var ring ui.Path
-			pt.StrokePath(ring.Circle(ox, oy, 8+pulse), 1, col.Alpha(max(0, .3-pulse/46)))
+			if !flowing && !small {
+				// Off: a quiet ring around you, no perpetual timer waking the display.
+				strokeCircle(pt, ox, oy, 10, 1, col.Alpha(.22))
+			}
 			if youBox.W > 0 {
 				pt.RichText(youBox.X, youBox.Y, 0, youName)
 			}
 		}
+		if hadTracks != (len(mc.tracks) > 0) {
+			motionEl.Repaint()
+		}
+	})
+
+	// Motion layer: only comets and the live pulse around you, drawn with
+	// GPU SDF fills/borders and 2-point polylines so zero masks enter the
+	// shared glyph/mask atlas.
+	motionEl.Draw(func(pt *ui.Painter, r ui.Rect) {
+		if tvNoMap() || !m.flowing {
+			return
+		}
+		now := pt.Now().UnixMilli()
+		if tvPlain() {
+			now = 0 // a TV's map holds still (ui_tv_plain.go)
+		}
+		phase := float32(now%mapFlowPeriod) / mapFlowPeriod
+		const pieces = 6
+		for _, tr := range mc.tracks {
+			trail := min(.2, 64/max(tr.length, 1))
+			for k := 0; k < 2; k++ {
+				t := frac(phase + tr.off + float32(k)/2)
+				s := t - .55*float32(math.Sin(2*math.Pi*float64(t)))/(2*math.Pi)
+				fade := min(1, s/.08, (1-s)/.1)
+				for j := 0; j < pieces; j++ {
+					f0 := s - trail*float32(pieces-j)/pieces
+					f1 := s - trail*float32(pieces-j-1)/pieces
+					if f1 <= 0 {
+						continue
+					}
+					ax, ay := tr.along(max(f0, 0))
+					bx, by := tr.along(f1)
+					q := float32(j+1) / pieces
+					pt.StrokePolyline([][2]float32{{ax, ay}, {bx, by}}, tr.cw*(.45+.55*q), tr.col.Alpha(fade*q*q))
+				}
+				hx, hy := tr.along(s)
+				hr := tr.cw/2 + 1.2
+				fillCircle(pt, hx, hy, hr+3, tr.col.Alpha(.18*fade))
+				fillCircle(pt, hx, hy, hr, tr.col.Alpha(fade))
+				fillCircle(pt, hx, hy, max(hr*.45, .9), style.RGBA(255, 255, 255, .95*fade))
+				if t < .3 {
+					u := t / .3
+					strokeCircle(pt, tr.x1, tr.y1, 5+11*u, 1.2*(1-u)+.3, tr.col.Alpha(.45*(1-u)*(1-u)))
+				}
+			}
+		}
+		pulse := float32(math.Mod(float64(now)/60, 14))
+		for _, y := range mc.yous {
+			strokeCircle(pt, y[0], y[1], 8+pulse, 1, mc.col.Alpha(max(0, .3-pulse/46)))
+		}
+		if mapTrace != nil || youTrace != nil || turnsTrace != nil || statsTrace != nil || legendTrace != nil || cardTrace != nil || phoneSpeedTrace != nil {
+			staticEl.Repaint()
+		}
+		if tvPlain() || !ui.Untrack(shown) {
+			return
+		}
 		switch {
-		case tvPlain():
-		case comets && phone:
+		case len(mc.tracks) > 0 && phone:
 			pt.AnimationFrameRate(30) // a phone's battery: smooth enough
-		case comets:
+		case len(mc.tracks) > 0:
 			pt.AnimationFrameRate(60)
 		case !small:
 			pt.AnimationFrameRate(20) // the pulse, a step every 50 ms
 		}
-	}
-	e.Draw(func(pt *ui.Painter, r ui.Rect) { paint(pt, r, true) }).
-		DrawOver(func(pt *ui.Painter, r ui.Rect) { paint(pt, r, false) })
+	})
 
 	// The stats at the top right.
-	var statsH float32
+	statsH := func() float32 { return 0 }
 	if !small && box.W >= 420 {
-		st := u.mapStats(c, p).LayoutBounds()
-		if statsTrace != nil {
-			statsTrace(st)
-		}
-		if st.W > 0 {
-			statsH = st.H
-		}
-		keepOff = append(keepOff, st)
+		stats = u.mapStats(p)
+		sh := stats.Size()
+		statsH = func() float32 { return sh.Get().Height }
 	}
 	if strip {
 		// The speed keeps to a corner clear of you, the exits, and the
-		// names of you and the exit in use, where they are likely to go.
-		near := func(x, y, r float32) ui.Rect { return ui.Rect{X: x*box.W - r, Y: y*box.H - r, W: 2 * r, H: 2 * r} }
-		avoid := []ui.Rect{near(yx, yy, 10), {X: yx*box.W + 6, Y: yy*box.H - 24, W: 30, H: 22}}
-		for _, d := range ds {
-			avoid = append(avoid, near(d.x, d.y, 10))
-			if d.head {
-				avoid = append(avoid, ui.Rect{X: d.x*box.W + 8, Y: d.y*box.H - 11, W: 14*float32(len([]rune(d.label))) + 8, H: 22})
+		// names of you and the exit in use, where they are likely to go:
+		// where they head for, made again as that changes.
+		ui.DynamicOn(func() any {
+			near := func(x, y, r float32) ui.Rect { return ui.Rect{X: x*box.W - r, Y: y*box.H - r, W: 2 * r, H: 2 * r} }
+			pr := m.target
+			yx, yy := float32(.5), float32(.55)
+			if m.you != nil {
+				yx, yy = pr.at(m.you.Lat, unwrap(m.you.Lon, m.around))
+			}
+			avoid := []ui.Rect{near(yx, yy, 10), {X: yx*box.W + 6, Y: yy*box.H - 24, W: 30, H: 22}}
+			for _, a := range arcs.Get() {
+				tx, ty := float32(.64), float32(.8)
+				if a.place != nil {
+					tx, ty = pr.at(a.place.Lat, unwrap(a.place.Lon, m.around))
+				}
+				avoid = append(avoid, near(tx, ty, 10))
+				if m.exitOK && a.place != nil && m.exit.Where.Place != nil && m.exit.Where.Place.City == a.place.City {
+					label := geo.Display(a.place.City)
+					avoid = append(avoid, ui.Rect{X: tx*box.W + 8, Y: ty*box.H - 11, W: 14*float32(len([]rune(label))) + 8, H: 22})
+				}
+			}
+			return avoid
+		}, func(avoid any) {
+			speed = u.phoneMapSpeed(p, box.W, box.H, ground, avoid.([]ui.Rect))
+		})
+	}
+	routes := func() []string {
+		var ids []string
+		for _, a := range arcs.Get() {
+			ids = append(ids, a.route)
+		}
+		return ids
+	}
+	arc := func(rid string) mapArc {
+		for _, a := range arcs.Get() {
+			if a.route == rid {
+				return a
 			}
 		}
-		keepOff = append(keepOff, u.phoneMapSpeed(c, p, box.W, box.H, ground, avoid))
+		return mapArc{route: rid}
 	}
-	u.home.legendW = 0 // the legend, if drawn, says again
 	// The routes' cards, in the expanded map: they come in one after
-	// another from the right as it opens, and fade as it shuts.
-	since := u.home.shown["map"].since
-	leaving := v != "expanded" && !u.home.cardsAt.IsZero() && c.Now().Sub(since) < cardsOut
-	if v != "expanded" && !leaving {
-		u.home.cardsAt = time.Time{} // gone
-	}
-	// At a phone's width the cards would cover the map: the groups list
-	// on the home says the same, each row leading to its group.
-	if (v == "expanded" || leaving) && box.W >= phoneWidth {
-		fresh := v == "expanded" && !u.home.cardsAt.Equal(since)
-		gone := float32(1)
-		if leaving {
-			gone = 1 - float32(c.Now().Sub(since))/float32(cardsOut)
-			c.After(16 * time.Millisecond)
-		} else {
-			u.home.cardsAt = since
-		}
-		sc := ui.Scroll(c.Key("map-routes")).Absolute().Right(18).Top(max(50, 16+statsH+14)).MaxHeight(max(0, box.H-max(50, 16+statsH+14)-18)).Width(270).Gap(8)
-		if leaving {
-			sc.Opacity(gone * gone).IgnoreInput(true).AccessHidden(true)
-		}
-		sc.Children(func() {
-			for i, a := range arcs {
-				rid := a.route
-				// A long node name ends in … within the card, the delay
-				// keeps its line at the right, and the card's tooltip
-				// has the whole name.
-				b := ui.ButtonBase(c.Key(rid)).Row().Gap(10).Padding(8, 10).Radius(p.r(8)).Background(p.sheet.Alpha(.88)).Border(1, p.hair).AlignItems(ui.Center).
-					Tooltip(a.node.Display).
-					OnClick(func() { u.home.x, u.home.sub = "routes", rid })
+	// another from the right as it opens, and fade as it shuts. At a
+	// phone's width the cards would cover the map: the groups list on the
+	// home says the same, each row leading to its group.
+	if expanded && box.W >= phoneWidth {
+		top := func() float32 { return max(50, 16+statsH()+14) }
+		ui.ScrollView().Key("map-routes").Style(style.Position(style.Absolute), style.Right(18), style.Top(top), style.MaxHeight(func() float32 { return max(0, box.H-top()-18) }), style.Width(270), style.Gap(8),
+			ui.Animate(&ui.Transition{Animation: ui.Animation{Duration: cardsOut}, Opacity: true, ExitDelay: -1}), style.Exit(style.Opacity(0))).Children(func() {
+			ui.For(routes, func(rid string) string { return rid }, func(rid string) {
 				in := cardIn
-				in.Delay = cardsAfter + time.Duration(i)*cardStagger
-				if fresh {
-					b.Jump("in", 0)
-				}
-				q := b.AnimateTo("in", 1, in)
-				op := q
-				if !a.live {
-					op *= .4
-				}
-				b.Opacity(op).Translate(18*(1-q), 0)
-				var nameEl, delayEl ui.Element
-				var traced int
+				in.Delay = cardsAfter + time.Duration(max(0, slices.Index(ui.Untrack(routes), rid)))*cardStagger
+				// A long node name ends in … within the card, the delay
+				// keeps its line at the right, and the card's tooltip has
+				// the whole name.
+				b := ui.ButtonBase().Key(rid).Style(style.Direction(style.Horizontal), style.Gap(10), style.Padding(8, 10), style.Radius(p.r(8)), style.Background(p.sheet.Alpha(.88)), style.BorderWidth(1), style.BorderColor(p.hair), style.Align(style.Center),
+					ui.Animate(&ui.Transition{Animation: in, Opacity: true, Pose: true}), style.Enter(style.Opacity(0), style.X(18)),
+					style.Opacity(func() float32 {
+						if arc(rid).live {
+							return 1
+						}
+						return .4
+					})).
+					Tooltip(func() string { return arc(rid).node.Display }).
+					OnClick(func() { u.openRoutes(rid, "") })
+				els := &mapCardEls{card: b}
+				cards[rid] = els
+				ui.OnCleanup(func() { delete(cards, rid) })
 				b.Children(func() {
-					swatch(c, p.routeColor(rid), 8).Shrink(0)
-					ui.Column(c).Grow(1).Shrink(1).Basis(0).MinWidth(0).Gap(2).Children(func() {
-						flagged(c, p, a.node, 14, func() {
-							traced++
-							nameEl = ui.Text(c, a.node.Display).FontSize(14).FontWeight(600).TextColor(p.ink).SingleLine().Shrink(1).MinWidth(0)
-						}).MinWidth(0)
-						ui.Row(c).Gap(6).AlignItems(ui.Center).MinWidth(0).Children(func() {
-							place := ui.Text(c, u.route(rid).Name+" · "+placeName(a.node)).FontSize(11.5).TextColor(p.mute).SingleLine().Shrink(1).MinWidth(0)
-							if net := exitNet(a.node.Where); net != "" {
-								place.Tooltip(net)
-							}
-							locTag(c, p, a.node.Where.Source)
+					ui.DynamicOn(func() any { return mapCard{arc(rid).node, u.route(rid).Name} }, func(k any) {
+						c := k.(mapCard)
+						n := c.node
+						swatch(p.routeColor(rid), 8).Style(style.NoShrink(true))
+						ui.Column().Style(style.Grow(1), style.Shrink(1), style.Basis(0), style.MinWidth(0), style.Gap(2)).Children(func() {
+							flagged(p, n, 14, func() {
+								els.name = ui.Text(n.Display).Style(style.FontSize(14), style.FontWeight(600), style.TextColor(p.ink), style.SingleLine(true), style.Shrink(1), style.MinWidth(0))
+							}).Style(style.MinWidth(0))
+							ui.Row().Style(style.Gap(6), style.Align(style.Center), style.MinWidth(0)).Children(func() {
+								place := ui.Text(c.route+" · "+placeName(n)).Style(style.FontSize(11.5), style.TextColor(p.mute), style.SingleLine(true), style.Shrink(1), style.MinWidth(0))
+								if net := exitNet(n.Where); net != "" {
+									place.Tooltip(net)
+								}
+								locTag(p, n.Where.Source)
+							})
 						})
+						if p.timedOut(n.Delay, n.Tested) {
+							els.delay = failTag(p, fmtDelay(n), 11)
+						} else {
+							els.delay = ui.Text(fmtDelay(n)).Style(style.FontSize(12), style.FontFeatures("tnum"), style.TextColor(delayColor(p, n.Delay, n.Tested)), style.NoWrap(true), style.NoShrink(true))
+						}
 					})
-					if p.timedOut(a.node.Delay, a.node.Tested) {
-						traced++
-						delayEl = failTag(c, p, fmtDelay(a.node), 11)
-					} else {
-						traced++
-						delayEl = ui.Text(c, fmtDelay(a.node)).FontSize(12).FontFeatures("tnum").TextColor(delayColor(p, a.node.Delay, a.node.Tested)).NoWrap().Shrink(0)
-					}
 				})
-				if cardTrace != nil && traced == 2 {
-					cardTrace(rid, nameEl.LayoutBounds(), delayEl.LayoutBounds())
-				}
-				if !leaving {
-					keepOff = append(keepOff, b.LayoutBounds())
-				}
-			}
+			})
 		})
 	}
 	// The legend is the board's: with another cell open, the routes say
 	// their colors there themselves.
-	if v != "expanded" && !small && on && u.home.x == "" {
-		var rows []ui.Rect
-		defer func() {
-			if legendTrace != nil {
-				legendTrace(rows)
-			}
-			u.home.legendW = 0
-			for _, r := range rows {
-				u.home.legendW = max(u.home.legendW, r.W)
-			}
-		}()
-		ui.Scroll(c.Key("map-legend")).Absolute().Right(20).Bottom(14).MaxHeight(max(0, box.H-14-statsH-16-8)).Gap(3).AlignItems(ui.End).Children(func() {
-			for _, a := range arcs {
-				row := ui.Row(c).Gap(6).AlignItems(ui.Center).Opacity(map[bool]float32{true: 1, false: .35}[a.live]).Children(func() {
-					ui.Text(c, u.route(a.route).Name).FontSize(11).TextColor(p.ink2)
-					ui.Box(c).Size(14, 2).Radius(p.r(1)).Background(p.routeColor(a.route))
+	if !expanded && !small {
+		ui.Show(func() bool { return u.home.x.Get() == "" && (u.snap.Get().Takeover.On || phone) }, func() {
+			l := ui.ScrollView().Key("map-legend").Style(style.Position(style.Absolute), style.Right(20), style.Bottom(14), style.MaxHeight(func() float32 { return max(0, box.H-14-statsH()-16-8) }), style.Gap(3), style.Align(style.End)).Children(func() {
+				ui.For(routes, func(rid string) string { return rid }, func(rid string) {
+					row := ui.Row().Style(style.Gap(6), style.Align(style.Center), style.Opacity(func() float32 {
+						if arc(rid).live {
+							return 1
+						}
+						return .35
+					})).Children(func() {
+						ui.Text(func() string { return u.route(rid).Name }).Style(style.FontSize(11), style.TextColor(p.ink2))
+						ui.Box().Style(style.Width(14), style.Height(2), style.Radius(p.r(1)), style.Background(p.routeColor(rid)))
+					})
+					legend[rid] = row
+					ui.OnCleanup(func() { delete(legend, rid) })
 				})
-				keepOff = append(keepOff, row.LayoutBounds())
-				rows = append(rows, row.LayoutBounds())
-			}
+			})
+			// The places fit left of it (fitMap).
+			lw := l.Size()
+			ui.Watch(func() float32 { return lw.Get().Width }, func(w, _ float32) { h.legendW.Set(w) })
+			ui.OnCleanup(func() { h.legendW.Set(0) })
 		})
 	}
 }
+
+// mapCardEls are a card of the expanded map and the parts of it the
+// names on the map, and the tests, look at.
+type mapCardEls struct{ card, name, delay ui.Element }
+
+// fillCircle draws a filled circle at (cx, cy) with radius r as a GPU
+// rounded rectangle, avoiding path-mask rasterization and atlas pressure.
+func fillCircle(pt *ui.Painter, cx, cy, r float32, c style.Color) {
+	if r <= 0 {
+		return
+	}
+	pt.Fill(ui.Rect{X: cx - r, Y: cy - r, W: 2 * r, H: 2 * r}, c, r)
+}
+
+// strokeCircle draws a circle outline centered at (cx, cy) with radius r and
+// stroke width w as a GPU rounded border, keeping zero masks in the atlas.
+func strokeCircle(pt *ui.Painter, cx, cy, r, w float32, c style.Color) {
+	if r <= 0 || w <= 0 {
+		return
+	}
+	or := r + w/2
+	pt.Border(ui.Rect{X: cx - or, Y: cy - or, W: 2 * or, H: 2 * or}, c, w, or)
+}
+
+type spanSizeKey struct {
+	themeFont string
+	themeSize float32
+	font      string
+	size      float32
+	weight    int
+	padded    bool
+	text      string
+}
+
+var (
+	spanSizeMu    sync.RWMutex
+	spanSizeCache = map[spanSizeKey][2]float32{}
+)
+
+// cachedSpanSize caches spanSize results across map repaints and resizes.
+func cachedSpanSize(pt *ui.Painter, font string, size float32, weight int, padded bool, s ui.Span) (float32, float32) {
+	t := pt.Theme()
+	k := spanSizeKey{themeFont: t.Font, themeSize: t.FontSize, font: font, size: size, weight: weight, padded: padded, text: s.Text}
+	spanSizeMu.RLock()
+	sz, ok := spanSizeCache[k]
+	spanSizeMu.RUnlock()
+	if ok {
+		return sz[0], sz[1]
+	}
+	w, h := spanSize(pt, s)
+	spanSizeMu.Lock()
+	if len(spanSizeCache) >= 512 {
+		clear(spanSizeCache)
+	}
+	spanSizeCache[k] = [2]float32{w, h}
+	spanSizeMu.Unlock()
+	return w, h
+}
+
+// spanSize is the size pt paints s in, as RichText lays it out.
+func spanSize(pt *ui.Painter, s ui.Span) (float32, float32) {
+	var st style.Attr
+	if t := pt.Theme(); t.Font != "" {
+		st = style.Of(style.Font(t.Font), style.FontSize(t.FontSize))
+	} else if t.FontSize > 0 {
+		st = style.FontSize(t.FontSize)
+	}
+	l := ui.ShapeRichText([]ui.Span{s}, st, 0)
+	return l.Width, l.Height
+}
+
+// easeMap sets the eased values of the map in view v going to what m
+// says: where it shows, the places on it, and the arcs. The view eases
+// to where it fits the places, and follows the pointer at once; so do the
+// places on it, by their degrees, so that they stay on their land.
+func (u *UI) easeMap(v string, m mapModel) {
+	h := &u.hero
+	jump := h.mapMoved
+	h.mapMoved = false
+	follow := func(key string, to float64) {
+		pe := h.paintEase(key, float32(to))
+		if jump {
+			pe.jump(float32(to))
+		}
+	}
+	t := m.target
+	follow("lon0", t.lon0)
+	follow("lon1", t.lon1)
+	follow("lat0", t.lat0)
+	follow("lat1", t.lat1)
+	// A place by its degrees; one not known stays at (fx, fy) of the view.
+	place := func(key string, pl *Place, fx, fy float64) {
+		lat, lon := t.lat1-fy*(t.lat1-t.lat0), t.lon0+fx/float64(m.span)*(t.lon1-t.lon0)
+		if pl != nil {
+			lat, lon = pl.Lat, unwrap(pl.Lon, m.around)
+		}
+		follow("lat"+key, lat)
+		follow("lon"+key, lon)
+	}
+	place("you", m.you, .5, .55)
+	draw := float32(0)
+	if m.on {
+		draw = 1
+	}
+	for _, a := range m.arcs {
+		place(a.route, a.place, .64, .8)
+		w, al := float32(1), float32(.3)
+		if a.live {
+			// Thicker with traffic, but a hairline still: 1.2 to 4 px.
+			w, al = 1.2+float32(a.share)*2.8, .9
+		}
+		if !m.on {
+			w, al = 0, 0
+		}
+		h.paintEase(v+"/w"+a.route, w)
+		h.paintEase(v+"/a"+a.route, al)
+		h.paintEase("d"+a.route, draw).curve(arcDraw, arcDrawFor)
+	}
+	grid := float32(.25)
+	if m.on {
+		grid = .6
+	}
+	h.paintEase("grid", grid)
+}
+
+// How an arc draws itself along its way as the map comes on.
+var arcDraw = ui.CubicBezier(.45, 0, .2, 1)
+
+const arcDrawFor = 1100 * time.Millisecond
 
 // alongQuad returns where along the quadratic curve (x0, y0) (cx, cy)
 // (x1, y1) a fraction of its length is, as Path.Trim measures it, and
@@ -1009,7 +1308,7 @@ func itoa(n int) string {
 // The exit in use takes the theme color: its box and its name, or the
 // block its name stands on. place puts the name, framed, gap DIPs beside
 // the mark, or where it is clear.
-func skinMarker(pt *ui.Painter, p *pal, ground ui.Color, tx, ty float32, label string, head, small bool, place func(gap, w, h float32) ui.Rect) {
+func skinMarker(pt *ui.Painter, p *pal, ground style.Color, tx, ty float32, label string, head, small bool, place func(gap, w, h float32) ui.Rect) {
 	side := float32(12)
 	if head {
 		side = 16
@@ -1030,15 +1329,16 @@ func skinMarker(pt *ui.Painter, p *pal, ground ui.Color, tx, ty float32, label s
 	if small && !head {
 		return
 	}
-	span := ui.Span{Text: p.cap(label), Font: p.labelFace(), Size: 11.5, Weight: 600, Color: p.ink}
+	size, weight := float32(11.5), 600
 	if head {
-		span.Size, span.Weight = 13, 700
+		size, weight = 13, 700
 	}
+	span := ui.Span{Text: p.cap(label), Style: style.Of(style.Font(p.labelFace()), style.FontSize(size), style.FontWeight(style.Weight(weight)), style.TextColor(p.ink))}
 	var padX, padY float32
 	if cross {
 		padX, padY = 6, 2
 	}
-	lw, lh := pt.MeasureText(0, span)
+	lw, lh := cachedSpanSize(pt, p.labelFace(), size, weight, false, span)
 	frame := place(side/2+6, lw+2*padX, lh+2*padY)
 	if frame.W == 0 {
 		return // no clear side for it on a phone's strip
@@ -1046,12 +1346,12 @@ func skinMarker(pt *ui.Painter, p *pal, ground ui.Color, tx, ty float32, label s
 	switch {
 	case cross && head:
 		pt.Fill(frame, p.accent, 0)
-		span.Color = p.onAccent
+		span.Style = style.Of(span.Style, style.TextColor(p.onAccent))
 	case cross:
 		pt.Fill(frame, p.sheet, 0)
-		pt.Stroke(frame, p.hair, 0, 1)
+		pt.Border(frame, p.hair, 1, 0)
 	case head:
-		span.Color = p.accentLine
+		span.Style = style.Of(span.Style, style.TextColor(p.accentLine))
 	}
 	if !cross {
 		// On a patch of the map's ground, as the round marks' names are.
@@ -1099,16 +1399,19 @@ const (
 )
 
 // paintEase is a value of the map eased as it paints, with the map's
-// 700 ms curve: an arc's width, which follows its route's share of the
-// traffic every second. Eased by AnimateTo, each tick would build the
-// whole window again for half a second; eased here, the frames on the way
-// only paint the map's routes again. A new target starts its curve from
-// where the value is, at the first painting after it was set.
+// 700 ms curve unless given another: an arc's width, which follows its
+// route's share of the traffic every second, or where the map shows. Eased
+// as animated values, each tick would run what reads them for half a
+// second; eased here, the frames on the way only paint the map again. A
+// new target starts its curve from where the value is, at the first
+// painting after it was set.
 type paintEase struct {
 	from, to float32
 	at0      time.Time
 	next     float32
 	pending  bool
+	ease     ui.Easing     // nil for mapEase
+	dur      time.Duration // 0 for mapEaseFor
 }
 
 var mapEase = ui.CubicBezier(.32, .86, .22, 1)
@@ -1116,7 +1419,7 @@ var mapEase = ui.CubicBezier(.32, .86, .22, 1)
 const mapEaseFor = 700 * time.Millisecond
 
 // paintEase returns the eased value under key, going to target.
-func (h *homeUI) paintEase(key string, target float32) *paintEase {
+func (h *heroUI) paintEase(key string, target float32) *paintEase {
 	if h.eases == nil {
 		h.eases = map[string]*paintEase{}
 	}
@@ -1136,16 +1439,36 @@ func (h *homeUI) paintEase(key string, target float32) *paintEase {
 	return pe
 }
 
+// curve has the value eased along ease over d.
+func (pe *paintEase) curve(ease ui.Easing, d time.Duration) {
+	pe.ease, pe.dur = ease, d
+}
+
+// jump puts the value at v at once.
+func (pe *paintEase) jump(v float32) {
+	pe.from, pe.to, pe.at0, pe.pending = v, v, time.Time{}, false
+}
+
 func (pe *paintEase) value(now time.Time) float32 {
-	t := float32(now.Sub(pe.at0)) / float32(mapEaseFor)
+	d, ease := pe.dur, pe.ease
+	if d == 0 {
+		d = mapEaseFor
+	}
+	if ease == nil {
+		ease = mapEase
+	}
+	t := float32(now.Sub(pe.at0)) / float32(d)
 	if t >= 1 || pe.at0.IsZero() {
 		return pe.to
 	}
-	return pe.from + (pe.to-pe.from)*mapEase(max(t, 0))
+	return pe.from + (pe.to-pe.from)*ease(max(t, 0))
 }
 
 // at is the value as pt paints it.
 func (pe *paintEase) at(pt *ui.Painter) float32 {
+	if pe == nil {
+		return 0
+	}
 	now := pt.Now()
 	if pe.pending {
 		pe.from, pe.to, pe.at0, pe.pending = pe.value(now), pe.next, now, false
@@ -1158,5 +1481,9 @@ func (pe *paintEase) at(pt *ui.Painter) float32 {
 
 // moving reports whether the value is still on its way.
 func (pe *paintEase) moving(pt *ui.Painter) bool {
-	return pe.pending || !pe.at0.IsZero() && pt.Now().Sub(pe.at0) < mapEaseFor
+	d := pe.dur
+	if d == 0 {
+		d = mapEaseFor
+	}
+	return pe.pending || !pe.at0.IsZero() && pt.Now().Sub(pe.at0) < d
 }

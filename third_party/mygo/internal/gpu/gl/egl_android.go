@@ -3,6 +3,8 @@ package gl
 import (
 	"errors"
 	"fmt"
+	"os"
+	"strings"
 
 	"github.com/ebitengine/purego"
 )
@@ -21,6 +23,8 @@ var (
 	eglDestroyContext      func(display, context uintptr) uint32
 	eglGetCurrentContext   func() uintptr
 	eglGetError            func() int32
+	eglQuerySurface        func(display, surface uintptr, attribute int32, value *int32) uint32
+	eglQueryString         func(display uintptr, name int32) string
 	eglSurfaceAttrib       func(display, surface uintptr, attribute, value int32) uint32
 )
 
@@ -36,6 +40,8 @@ const (
 	eglAlphaSize      = 0x3021
 	eglContextVersion = 0x3098
 
+	eglExtensions               = 0x3055
+	eglBufferAge                = 0x313D
 	eglSwapBehavior             = 0x3093
 	eglBufferPreserved          = 0x3094
 	eglSwapBehaviorPreservedBit = 0x0400
@@ -51,7 +57,7 @@ func loadEGL() error {
 		"eglCreateContext": &eglCreateContext, "eglCreateWindowSurface": &eglCreateWindowSurface,
 		"eglMakeCurrent": &eglMakeCurrent, "eglSwapBuffers": &eglSwapBuffers, "eglDestroySurface": &eglDestroySurface,
 		"eglDestroyContext": &eglDestroyContext, "eglGetCurrentContext": &eglGetCurrentContext, "eglGetError": &eglGetError,
-		"eglSurfaceAttrib": &eglSurfaceAttrib,
+		"eglSurfaceAttrib": &eglSurfaceAttrib, "eglQuerySurface": &eglQuerySurface, "eglQueryString": &eglQueryString,
 	} {
 		sym, err := purego.Dlsym(lib, name)
 		if err != nil || sym == 0 {
@@ -72,11 +78,15 @@ func loadEGL() error {
 //
 // Where EGL keeps a window's buffer across a swap (EGL_BUFFER_PRESERVED),
 // Preserved tells so: a frame then need draw only what changed since the
-// last (gl.Renderer.Partial), as a focus moving on a TV's remote, where a
-// GPU of a TV box takes tens of milliseconds to draw a whole screen.
+// last (gl.Renderer.Partial). On Android phones, many Adreno and Mali
+// drivers accept EGL_BUFFER_PRESERVED and report buffer age 1 while still
+// rotating stale triple-buffered GraphicBuffers (flashing old pages back
+// during small animations) or paying a full-screen front-to-back GPU copy
+// on every swap; therefore Preserved stays off by default and is opt-in
+// via MYGO_PARTIAL=1 for low-end TV boxes that benefit from it.
 type Window struct {
 	display, config, context, surface uintptr
-	preservable                       bool
+	preservable, hasBufferAge         bool
 	// Preserved is whether the surface keeps its buffer across a swap.
 	Preserved bool
 }
@@ -94,12 +104,19 @@ func NewWindow(native uintptr) (*Window, error) {
 	if w.display == 0 || eglInitialize(w.display, nil, nil) == 0 {
 		return nil, fmt.Errorf("gl: EGL has no display (%#x)", eglGetError())
 	}
-	// A configuration whose window surfaces can keep their buffer across
-	// a swap, else any.
-	attribs := []int32{eglRenderableType, eglOpenGLES3Bit, eglSurfaceType, eglWindowBit | eglSwapBehaviorPreservedBit,
+	wantPartial := os.Getenv("MYGO_PARTIAL") == "1"
+	if wantPartial {
+		extensions := " " + eglQueryString(w.display, eglExtensions) + " "
+		w.hasBufferAge = strings.Contains(extensions, " EGL_EXT_buffer_age ") || strings.Contains(extensions, " EGL_KHR_partial_update ")
+	}
+	surfaceType := int32(eglWindowBit)
+	if wantPartial && w.hasBufferAge {
+		surfaceType |= eglSwapBehaviorPreservedBit
+		w.preservable = true
+	}
+	attribs := []int32{eglRenderableType, eglOpenGLES3Bit, eglSurfaceType, surfaceType,
 		eglRedSize, 8, eglGreenSize, 8, eglBlueSize, 8, eglAlphaSize, 8, eglNone}
 	var n int32
-	w.preservable = true
 	if eglChooseConfig(w.display, &attribs[0], &w.config, 1, &n) == 0 || n == 0 {
 		w.preservable = false
 		attribs[3] = eglWindowBit
@@ -138,7 +155,7 @@ func (w *Window) Attach(native uintptr) error {
 		w.Detach()
 		return err
 	}
-	w.Preserved = w.preservable && !noPartial && eglSurfaceAttrib(w.display, w.surface, eglSwapBehavior, eglBufferPreserved) != 0
+	w.Preserved = os.Getenv("MYGO_PARTIAL") == "1" && w.hasBufferAge && w.preservable && eglSurfaceAttrib(w.display, w.surface, eglSwapBehavior, eglBufferPreserved) != 0
 	return nil
 }
 
@@ -161,6 +178,15 @@ func (w *Window) Detach() {
 // with no surface (EGL_KHR_surfaceless_context), to delete its objects.
 func (w *Window) MakeCurrent() bool {
 	return eglMakeCurrent(w.display, w.surface, w.surface, w.context) != 0
+}
+
+// BufferAge is the age of the back buffer, or zero when unknown.
+func (w *Window) BufferAge() int32 {
+	var age int32
+	if w.Preserved && eglQuerySurface(w.display, w.surface, eglBufferAge, &age) != 0 {
+		return age
+	}
+	return 0
 }
 
 // Swap shows the frame drawn into the surface.

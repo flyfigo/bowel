@@ -263,7 +263,7 @@ Moho
 
 **对技术选型的影响（以后再定，不影响 macOS 第一版）**
 
-- **MyGo 支持桌面端和 Android**：Android 版和桌面版是同一份 Go 代码，手机、平板和电视各有自己的布局，VPN、扫码这些系统功能是 Kotlin 写的原生模块。iOS 版（未发布）用 Flutter。
+- **MyGo 支持桌面端、Android 和 iOS**：三端是同一份 Go 代码，手机、平板和电视各有自己的布局，VPN、扫码这些系统功能是原生模块（Android 用 Kotlin，iOS 用 Swift）。iOS 版未发布。
 - 不管界面用什么做，**产品逻辑层都应该写成平台无关的 Go 包**，四端复用，例如路由模板、Provider 管理、状态判定、规则生成。现在 macOS 版就按这个边界来写。
 - iOS 必须把 mihomo **作为库链接进 App**（不能起子进程），所以 App 会受 GPL-3.0 约束，需要开源。iOS 的 Network Extension 还有约 50 MB 的内存上限，要专门优化。Android 上内核是单独的可执行文件，和桌面一样不链接。
 - 移动端只有 VPN 一个入口，§2 的状态模型照样成立，只是入口那一行只有一项。
@@ -301,7 +301,7 @@ Moho
 | **从哪进** 入口 | 给命令行工具、专用浏览器窗口一扇只通一个路由组的门 | 监听器的 `proxy:`（不经过规则）；`IN-PORT` `IN-NAME` `IN-TYPE` | 有专用端口（`core.ExtraPort`）：一个本机端口绑一个路由组，规则和模式都不看。只能用命令行设（`bowel settings set extraPorts`），界面里没有 |
 | **什么协议** | SSH 的 22 端口、BT 的 DHT 端口；拦下 QUIC；给语音和游戏挑能走 UDP 的节点 | `NETWORK` `DST-PORT` `SRC-PORT`，用 `AND` 组合 | 一部分：规则编辑器里的「端口」规则（`KindPort`，#372），写成 `DST-PORT` 或 `AND,((NETWORK,UDP),(DST-PORT,…))`，53、80、443 不能写；还没有服务 › 端口一栏。出口锁定在内部用 `AND,((NETWORK,UDP),(<规则>)),REJECT` 拦下节点带不了的 UDP |
 
-桌面和 Android 用的 mihomo（v1.19.33）都支持上面这些写法。
+桌面和 Android 用的 mihomo（v1.19.34）都支持上面这些写法。
 
 ### 9.3 每个维度住在哪
 

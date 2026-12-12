@@ -791,6 +791,9 @@ func (a *App) mcpServer() *mcp.Server {
 					out := map[string]any{"host": host, "site": routes.Site(host), "sure": sure, "userRule": mine}
 					if sure {
 						out["route"], out["rule"] = id, rule
+					} else if id != "" {
+						out["route"], out["rule"] = id, rule
+						out["note"] = fmt.Sprintf("A rule of addresses before %s looks the name up (resolve): if the address it gets is in that rule, that rule takes it; else route %s.", rule, id)
 					} else {
 						out["note"] = "No user rule or built-in domain rule matches; GeoSite/GeoIP data decides, else the default route."
 					}
@@ -1508,9 +1511,9 @@ var mcpStop context.CancelFunc
 // startMCP serves the tools for the app's life, on the socket and, when
 // BOWEL_MCP_HTTP asks, over HTTP; stopMCP ends that, taking both away.
 func (a *App) startMCP() {
-	if onAndroid {
-		// No other program on a phone can start or reach it: Android has
-		// no MCP, and its settings don't offer it.
+	if !desktopServices() {
+		// No other program on a phone can start or reach it: a phone has
+		// no MCP, and its settings don't offer it (phoneSections).
 		return
 	}
 	ctx, cancel := context.WithCancel(context.Background())
